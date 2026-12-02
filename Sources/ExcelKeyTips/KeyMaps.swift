@@ -21,7 +21,7 @@ struct TriggerRequest {
     let parent: Character
 }
 
-/// Ported verbatim from docs/reference/init.lua (lines 10-71).
+/// Letter maps from the original Hammerspoon script: https://github.com/jacber01/Excel-mac-keytips
 enum KeyMaps {
     static let bordersStandard: LetterMap = [
         ("B", ["Bottom Border"]), ("T", ["Top Border"]), ("L", ["Left Border"]), ("R", ["Right Border"]),
@@ -30,7 +30,7 @@ enum KeyMaps {
         ("P", ["Top and Bottom Border"]), ("U", ["Top and Thick Bottom Border"]),
         ("E", ["Top and Double Bottom Border"]), ("G", ["Draw Border Grid"]), ("S", ["Erase Border"]),
     ]
-    // From docs/reference/init-american.lua line 11.
+    // American borders layout, from the same script's "American Layout" variant.
     static let bordersAmerican: LetterMap = [
         ("O", ["Bottom Border"]), ("P", ["Top Border"]), ("L", ["Left Border"]), ("R", ["Right Border"]),
         ("N", ["No Border"]), ("A", ["All Borders"]), ("S", ["Outside Borders"]), ("T", ["Thick Box Border"]),

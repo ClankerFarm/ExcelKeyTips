@@ -1,6 +1,6 @@
 import AppKit
 
-/// Shared pill look (spec §4): 18x20 rounded rect, white uppercase letter.
+/// Shared pill look: 18x20 rounded rect, white uppercase letter (matches Excel's own KeyTip pill).
 enum TipStyle {
     static let fill = NSColor(srgbRed: 116.0 / 255.0, green: 116.0 / 255.0, blue: 116.0 / 255.0, alpha: 1)
     static let width: CGFloat = 18

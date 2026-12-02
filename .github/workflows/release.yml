@@ -1,6 +1,6 @@
 name: release
 # Every push to main that touches the app builds it on a Mac runner and publishes a GitHub Release
-# (v1.0.<run number>) with ExcelKeyTips.zip + its SHA-256. The app's updater downloads that.
+# (v1.0.<run number>) with ExcelKeyTips.dmg (for people), ExcelKeyTips.zip + its SHA-256 (for the in-app updater).
 on:
   push:
     branches: [main]
@@ -27,10 +27,12 @@ jobs:
           ditto -c -k --keepParent ExcelKeyTips.app ExcelKeyTips.zip
           shasum -a 256 ExcelKeyTips.zip | cut -d' ' -f1 > ExcelKeyTips.zip.sha256
           cat ExcelKeyTips.zip.sha256
+          mkdir dmg && cp -R ExcelKeyTips.app dmg/ && ln -s /Applications dmg/Applications
+          hdiutil create -volname ExcelKeyTips -srcfolder dmg -ov -format UDZO ExcelKeyTips.dmg
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
           NOTES: ${{ github.event.head_commit.message }}
         run: |
-          gh release create "v1.0.${{ github.run_number }}" build/ExcelKeyTips.zip build/ExcelKeyTips.zip.sha256 \
+          gh release create "v1.0.${{ github.run_number }}" build/ExcelKeyTips.dmg build/ExcelKeyTips.zip build/ExcelKeyTips.zip.sha256 \
             --title "1.0.${{ github.run_number }}" --notes "${NOTES:-Manual build}"
