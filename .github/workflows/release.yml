@@ -1,0 +1,36 @@
+name: release
+# Every push to main that touches the app builds it on a Mac runner and publishes a GitHub Release
+# (v1.0.<run number>) with ExcelKeyTips.zip + its SHA-256. The app's updater downloads that.
+on:
+  push:
+    branches: [main]
+    paths: ['Sources/**', 'Resources/**', 'build.sh', 'tools/**', '.github/workflows/release.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: release
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build (universal, unsigned)
+        env:
+          ARCHS: arm64 x86_64
+          BUILD_NUMBER: ${{ github.run_number }}
+          CI_UNSIGNED: '1'
+        run: ./build.sh
+      - name: Package
+        run: |
+          cd build
+          ditto -c -k --keepParent ExcelKeyTips.app ExcelKeyTips.zip
+          shasum -a 256 ExcelKeyTips.zip | cut -d' ' -f1 > ExcelKeyTips.zip.sha256
+          cat ExcelKeyTips.zip.sha256
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTES: ${{ github.event.head_commit.message }}
+        run: |
+          gh release create "v1.0.${{ github.run_number }}" build/ExcelKeyTips.zip build/ExcelKeyTips.zip.sha256 \
+            --title "1.0.${{ github.run_number }}" --notes "${NOTES:-Manual build}"
