@@ -25,7 +25,7 @@ final class KeyTipEngine {
     // Timing constants
     private let seqTimeout: TimeInterval = 1.5
     private let chainTimeout: TimeInterval = 3.0
-    private let scanWindowDuration: TimeInterval = 8.0
+    private let scanWindowDuration: TimeInterval = 3.0   // silence timeout; a broken sequence ends it sooner
     private let activationDelays: [TimeInterval] = [0.03, 0.12, 0.3, 0.6, 1.0, 1.5]
     private let maxTipLifetime: TimeInterval = 15.0
     private let goneGrace: TimeInterval = 0.6
@@ -151,6 +151,17 @@ final class KeyTipEngine {
                     triggerMatchedThisWindow = true
                     Diagnostics.shared.autoTriggerMatched()
                     keySeqBuffer = ""
+                }
+            }
+            // Armed only while the sequence can still lead to a dropdown: a key that is not a
+            // parent key, not a trigger and not the start of a 2-key trigger ends it right away.
+            if !triggerMatchedThisWindow && !tipsActive {
+                let s = String(ch)
+                let useful = KeyMaps.parentKeys.contains(ch) || KeyMaps.triggers[s] != nil
+                    || KeyMaps.triggers.keys.contains { $0.count == 2 && $0.hasPrefix(s) }
+                if !useful {
+                    Diagnostics.shared.log("sequence broken by \(s); disarming")
+                    cancelScanWindow()
                 }
             }
         }
