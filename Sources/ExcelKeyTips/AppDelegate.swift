@@ -90,7 +90,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let setup = NSMenuItem(title: "Setup & Shortcuts\u{2026}", action: #selector(showSetup), keyEquivalent: "")
         setup.target = self
         menu.addItem(setup)
-        menu.addItem(tokenItem)
+        // GitHub Token… is only for a private repo; the repo is public, so it is left out of the menu.
         menu.addItem(checkUpdatesItem)
         let about = NSMenuItem(title: "About ExcelKeyTips", action: #selector(showAbout), keyEquivalent: "")
         about.target = self
