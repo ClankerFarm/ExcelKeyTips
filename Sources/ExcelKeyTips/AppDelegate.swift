@@ -16,6 +16,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let tapStatusItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let recordDiagnosticsItem = NSMenuItem(title: "", action: #selector(toggleDiagnosticsRecording), keyEquivalent: "")
     private let revealDiagnosticsItem = NSMenuItem(title: "Reveal Diagnostics Folder", action: #selector(revealDiagnosticsFolder), keyEquivalent: "")
+    private let diagnosticsItem = NSMenuItem(title: "Diagnostics", action: nil, keyEquivalent: "")
+    private let tapStatusSeparator = NSMenuItem.separator()
     private let autoDiagItem = NSMenuItem(title: "Auto-Save Failed Attempts", action: #selector(toggleAutoDiag), keyEquivalent: "")
     private let updater = Updater()
     private let updateAvailableItem = NSMenuItem(title: "Update Available \u{2014} Install", action: #selector(installAvailableUpdate), keyEquivalent: "")
@@ -25,7 +27,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var setupController: SetupWindowController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        UserDefaults.standard.register(defaults: ["enabled": true, "bordersLayout": BordersLayout.standard.rawValue, "autoDiag": true])
+        UserDefaults.standard.register(defaults: ["enabled": true, "bordersLayout": BordersLayout.standard.rawValue, "autoDiag": false])
         let defaults = UserDefaults.standard
         engine.layout = BordersLayout(rawValue: defaults.string(forKey: "bordersLayout") ?? "") ?? .standard
 
@@ -41,7 +43,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             defaults.set(true, forKey: "didShowSetup")
             showSetup()
         }
-        Diagnostics.shared.writeStatus()
     }
 
     // MARK: Menu
@@ -64,7 +65,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         tapStatusItem.isEnabled = false
         menu.addItem(updateAvailableItem)
         menu.addItem(tapStatusItem)
-        menu.addItem(.separator())
+        menu.addItem(tapStatusSeparator)
         menu.addItem(enabledItem)
 
         let bordersItem = NSMenuItem(title: "Borders Layout", action: nil, keyEquivalent: "")
@@ -78,7 +79,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
         menu.addItem(accessItem)
 
-        let diagnosticsItem = NSMenuItem(title: "Diagnostics", action: nil, keyEquivalent: "")
         let diagnosticsMenu = NSMenu(title: "Diagnostics")
         diagnosticsMenu.addItem(recordDiagnosticsItem)
         diagnosticsMenu.addItem(revealDiagnosticsItem)
@@ -138,6 +138,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuWillOpen(_ menu: NSMenu) {
         refreshMenu()
+        // Diagnostics are a hidden backend tool: shown only when Option is held while opening the menu.
+        // The tap status line also shows by itself if the keyboard hook failed.
+        let dev = NSEvent.modifierFlags.contains(.option)
+        diagnosticsItem.isHidden = !dev
+        tapStatusItem.isHidden = !dev && monitor.tapState != .failed
+        tapStatusSeparator.isHidden = tapStatusItem.isHidden
         updater.checkIfStale()
     }
 

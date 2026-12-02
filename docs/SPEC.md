@@ -152,3 +152,6 @@ Items: AXMenuItem or AXMenuButton. Tip position is unchanged (the Lua formula, c
 - Letter press: no Thread.sleep; the click-fallback check is scheduled with asyncAfter.
 - Diagnostics: auto-sessions don't build the header until they save; status.txt is written at launch and when the tap state becomes .failed only.
 - The Excel AX app element is cached per Excel pid (no 2 s expiry) and dropped on deactivate/terminate.
+
+### 7c. Diagnostics are hidden by default (user decision 2026-12-02)
+Auto-save is OFF by default (`autoDiag` false), so no auto-sessions run and status.txt is not written. The Diagnostics submenu and the tap status line are shown only when Option is held while opening the menu (the status line also shows on its own when the tap has FAILED). A manual recording runs only when started from that hidden menu.

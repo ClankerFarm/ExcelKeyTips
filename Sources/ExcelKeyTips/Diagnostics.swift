@@ -92,7 +92,7 @@ final class Diagnostics {
     // MARK: Status file
 
     func writeStatus() {
-        guard let provider = headerProvider else { return }
+        guard autoEnabled, let provider = headerProvider else { return }   // off unless diagnostics are switched on
         var lines = provider()
         lines.append("updated: \(ISO8601DateFormatter().string(from: Date()))")
         let file = directory.appendingPathComponent("status.txt")
