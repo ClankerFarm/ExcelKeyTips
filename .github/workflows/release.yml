@@ -2,9 +2,13 @@ name: release
 # Every push to main that touches the app builds it on a Mac runner and publishes a GitHub Release
 # (v1.0.N) with ExcelKeyTips.dmg (for people), ExcelKeyTips.zip + its SHA-256 (for the in-app updater).
 #
-# Beta: a push to the `beta` branch, or running this workflow by hand on any branch other than main
-# (Actions ▸ release ▸ Run workflow), publishes the same thing as a pre-release. Only users who ticked
+# Beta: a push to the `beta` branch publishes the same thing as a pre-release. Only users who ticked
 # "Receive Beta Updates" in the app's menu are offered it; GitHub's "latest" release never points at one.
+#
+# Security: releases are made only here, by a push to main or beta (both protected by rulesets: PR
+# with green `ci`). There is no manual trigger. The job runs in the `release` environment, which only
+# main and beta may use, so a workflow changed on another branch cannot reach its secrets. Actions are
+# pinned to a full commit SHA, and ${{ }} values reach shell scripts only through env:.
 #
 # Numbering: a beta is a test build of the NEXT stable version.
 #   stable 1.0.7 -> beta 1.0.8-beta.1 -> beta 1.0.8-beta.2 -> stable 1.0.8 -> beta 1.0.9-beta.1 ...
@@ -14,19 +18,23 @@ on:
   push:
     branches: [main, beta]
     paths: ['Sources/**', 'Resources/**', 'build.sh', 'tools/**', '.github/workflows/release.yml']
-  workflow_dispatch:
-permissions:
-  contents: write
+permissions: {}
 concurrency: release
 jobs:
   build:
     runs-on: macos-15
     timeout-minutes: 20
+    environment: release
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Version
         env:
           GH_TOKEN: ${{ github.token }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
           gh release list --limit 200 --json tagName,isPrerelease \
             -q '.[] | "\(.tagName) \(.isPrerelease)"' > releases.txt
@@ -34,7 +42,7 @@ jobs:
           S=$(sed -nE 's/^v1\.0\.([0-9]+) false$/\1/p' releases.txt | sort -n | tail -1)
           B=$(sed -nE 's/^v1\.0\.([0-9]+)[^ ]* true$/\1/p' releases.txt | sort -n | tail -1)
           S=${S:-0}; B=${B:-0}
-          if [ "${{ github.ref_name }}" = "main" ]; then BETA=0; else BETA=1; fi
+          if [ "$REF_NAME" = "main" ]; then BETA=0; else BETA=1; fi
           if [ "$B" -gt "$S" ] && ! grep -q "^v1\.0\.$B " releases.txt; then
             N=$B                       # betas of 1.0.B are out: this continues / finishes 1.0.B
           elif [ "$B" -gt "$S" ]; then
@@ -70,6 +78,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           NOTES: ${{ github.event.head_commit.message }}
+          SHA: ${{ github.sha }}
         run: |
           # A tag left behind by a deleted release would make gh attach this build to that old commit.
           if git ls-remote --exit-code --tags origin "refs/tags/v$VERSION" >/dev/null; then
@@ -82,4 +91,4 @@ jobs:
             EXTRA=(--latest)
           fi
           gh release create "v$VERSION" build/ExcelKeyTips.dmg build/ExcelKeyTips.zip build/ExcelKeyTips.zip.sha256 \
-            --target "${{ github.sha }}" --title "$VERSION" --notes "${NOTES:-Manual build}" "${EXTRA[@]}"
+            --target "$SHA" --title "$VERSION" --notes "${NOTES:-Manual build}" "${EXTRA[@]}"
