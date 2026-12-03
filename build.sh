@@ -22,11 +22,11 @@ for ARCH in "${ARCHS[@]}"; do rm "build/$APP-$ARCH"; done
 strip -x "$OUT/Contents/MacOS/$APP"
 
 cp Resources/Info.plist "$OUT/Contents/Info.plist"
-# Version: GitHub builds set BUILD_NUMBER (the run number) -> 1.0.N; local dev builds are build 0,
-# so any GitHub release counts as newer.
+# Version: GitHub builds set BUILD_NUMBER (N) and VERSION ("1.0.N", or "1.0.N-beta.K" for a beta);
+# local dev builds are build 0, so any GitHub release counts as newer.
 N="${BUILD_NUMBER:-0}"
 plutil -replace CFBundleVersion -string "$N" "$OUT/Contents/Info.plist"
-plutil -replace CFBundleShortVersionString -string "1.0.$N" "$OUT/Contents/Info.plist"
+plutil -replace CFBundleShortVersionString -string "${VERSION:-1.0.$N}" "$OUT/Contents/Info.plist"
 plutil -insert EKTBuildDate -string "$(date '+%Y-%m-%d %H:%M')" "$OUT/Contents/Info.plist"
 [ -z "${CI_UNSIGNED:-}" ] && plutil -insert EKTDiagnosticsDir -string "$PWD/diagnostics" "$OUT/Contents/Info.plist"
 [ -f Resources/AppIcon.icns ] && cp Resources/AppIcon.icns "$OUT/Contents/Resources/"

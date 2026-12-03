@@ -51,6 +51,8 @@ private final class TipPanel: NSPanel {
         isOpaque = false
         backgroundColor = .clear
         hasShadow = false
+        // No system fade or zoom: TipOverlay runs its own short fade (see `fadeIn`).
+        animationBehavior = .none
         ignoresMouseEvents = true
         isReleasedWhenClosed = false
         hidesOnDeactivate = false
@@ -66,6 +68,12 @@ private final class TipPanel: NSPanel {
 /// One pre-created panel covering the union of all tip rects; ordered out when hidden.
 final class TipOverlay {
     private let panel = TipPanel()
+    /// Short fade so the tips feel smooth but are fully visible almost at once. Only the window's
+    /// alpha changes, and the window server composites that on the GPU: no redraws, next to no CPU.
+    private let fadeIn: TimeInterval = 0.08
+    private let fadeOut: TimeInterval = 0.06
+    /// Bumped on every show/hide, so a fade-out that finishes late never hides newer tips.
+    private var serial = 0
 
     func show(_ tips: [(letter: Character, frame: CGRect)], screens: ScreenMap) {
         guard !tips.isEmpty else { hideAll(); return }
@@ -85,15 +93,48 @@ final class TipOverlay {
         }
         var union = rects[0].rect
         for r in rects.dropFirst() { union = union.union(r.rect) }
-        panel.setFrame(union, display: false)
-        panel.tipsView.frame = NSRect(origin: .zero, size: union.size)
-        panel.tipsView.pills = rects.map { (letter: $0.letter, rect: $0.rect.offsetBy(dx: -union.minX, dy: -union.minY)) }
-        panel.tipsView.needsDisplay = true
-        panel.displayIfNeeded()   // draw first so a stale frame never flashes
-        panel.orderFrontRegardless()
+        TipOverlay.withoutAnimation {
+            panel.setFrame(union, display: false, animate: false)
+            panel.tipsView.frame = NSRect(origin: .zero, size: union.size)
+            panel.tipsView.pills = rects.map { (letter: $0.letter, rect: $0.rect.offsetBy(dx: -union.minX, dy: -union.minY)) }
+            panel.displayIfNeeded()   // draw first so a stale frame never flashes
+            panel.alphaValue = 0
+            panel.orderFrontRegardless()
+        }
+        serial += 1
+        let duration = fadeIn
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = duration
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            panel.animator().alphaValue = 1
+        }
     }
 
     func hideAll() {
-        if panel.isVisible { panel.orderOut(nil) }
+        guard panel.isVisible else { return }
+        serial += 1
+        let mine = serial
+        let duration = fadeOut
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = duration
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            panel.animator().alphaValue = 0
+        }, completionHandler: { [weak self] in
+            guard let self = self, self.serial == mine else { return }   // shown again meanwhile
+            self.panel.orderOut(nil)
+            self.panel.alphaValue = 1
+        })
+    }
+
+    /// Zero-duration AppKit animation context and no implicit Core Animation actions.
+    private static func withoutAnimation(_ body: () -> Void) {
+        NSAnimationContext.beginGrouping()
+        NSAnimationContext.current.duration = 0
+        NSAnimationContext.current.allowsImplicitAnimation = false
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        body()
+        CATransaction.commit()
+        NSAnimationContext.endGrouping()
     }
 }

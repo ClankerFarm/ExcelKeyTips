@@ -6,8 +6,10 @@ name: release
 # (Actions ▸ release ▸ Run workflow), publishes the same thing as a pre-release. Only users who ticked
 # "Receive Beta Updates" in the app's menu are offered it; GitHub's "latest" release never points at one.
 #
-# N is one more than the highest v1.0.N tag so far (pre-releases included), so every build, stable
-# or beta, has a higher number than the one before it.
+# Numbering: a beta is a test build of the NEXT stable version.
+#   stable 1.0.7 -> beta 1.0.8-beta.1 -> beta 1.0.8-beta.2 -> stable 1.0.8 -> beta 1.0.9-beta.1 ...
+# The app's updater orders them the same way (Updater.VersionKey): a stable release is newer than
+# every beta with its number. Older apps compare only N, so they still see each step as an update.
 on:
   push:
     branches: [main, beta]
@@ -26,13 +28,31 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          LAST=$(gh release list --limit 200 --json tagName -q '.[].tagName' \
-                 | sed -nE 's/^v1\.0\.([0-9]+).*/\1/p' | sort -n | tail -1)
-          N=$(( ${LAST:-0} + 1 ))
+          gh release list --limit 200 --json tagName,isPrerelease \
+            -q '.[] | "\(.tagName) \(.isPrerelease)"' > releases.txt
+          # S: highest stable N. B: highest N of any pre-release.
+          S=$(sed -nE 's/^v1\.0\.([0-9]+) false$/\1/p' releases.txt | sort -n | tail -1)
+          B=$(sed -nE 's/^v1\.0\.([0-9]+)[^ ]* true$/\1/p' releases.txt | sort -n | tail -1)
+          S=${S:-0}; B=${B:-0}
           if [ "${{ github.ref_name }}" = "main" ]; then BETA=0; else BETA=1; fi
+          if [ "$B" -gt "$S" ] && ! grep -q "^v1\.0\.$B " releases.txt; then
+            N=$B                       # betas of 1.0.B are out: this continues / finishes 1.0.B
+          elif [ "$B" -gt "$S" ]; then
+            N=$(( B + 1 ))             # 1.0.B was taken by an old-style beta tag
+          else
+            N=$(( S + 1 ))
+          fi
+          if [ "$BETA" = "1" ]; then
+            K=$(sed -nE "s/^v1\.0\.$N-beta\.([0-9]+) .*/\1/p" releases.txt | sort -n | tail -1)
+            VERSION="1.0.$N-beta.$(( ${K:-0} + 1 ))"
+          else
+            VERSION="1.0.$N"
+          fi
+          rm releases.txt
           echo "BUILD_NUMBER=$N" >> "$GITHUB_ENV"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
           echo "BETA=$BETA" >> "$GITHUB_ENV"
-          echo "Building 1.0.$N (beta=$BETA)"
+          echo "Building $VERSION (beta=$BETA; highest stable 1.0.$S, highest beta 1.0.$B)"
       - name: Build (universal, unsigned)
         env:
           ARCHS: arm64 x86_64
@@ -51,11 +71,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           NOTES: ${{ github.event.head_commit.message }}
         run: |
-          N="$BUILD_NUMBER"
-          if [ "$BETA" = "1" ]; then
-            EXTRA=(--prerelease --latest=false); TITLE="1.0.$N beta"
-          else
-            EXTRA=(--latest); TITLE="1.0.$N"
+          # A tag left behind by a deleted release would make gh attach this build to that old commit.
+          if git ls-remote --exit-code --tags origin "refs/tags/v$VERSION" >/dev/null; then
+            echo "::error::Tag v$VERSION already exists (left from a deleted release?). Delete the tag, then re-run."
+            exit 1
           fi
-          gh release create "v1.0.$N" build/ExcelKeyTips.dmg build/ExcelKeyTips.zip build/ExcelKeyTips.zip.sha256 \
-            --target "${{ github.sha }}" --title "$TITLE" --notes "${NOTES:-Manual build}" "${EXTRA[@]}"
+          if [ "$BETA" = "1" ]; then
+            EXTRA=(--prerelease --latest=false)
+          else
+            EXTRA=(--latest)
+          fi
+          gh release create "v$VERSION" build/ExcelKeyTips.dmg build/ExcelKeyTips.zip build/ExcelKeyTips.zip.sha256 \
+            --target "${{ github.sha }}" --title "$VERSION" --notes "${NOTES:-Manual build}" "${EXTRA[@]}"

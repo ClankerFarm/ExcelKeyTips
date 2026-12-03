@@ -5,7 +5,7 @@ typealias LetterMap = [(letter: Character, patterns: [String])]
 
 enum BordersLayout: String {
     case standard
-    case american
+    case american   // shown as "Windows" in the menu; raw value kept so saved settings still load
 }
 
 struct KeyContext {

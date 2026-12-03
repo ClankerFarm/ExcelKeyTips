@@ -42,7 +42,7 @@ Open a dropdown with Excel's own KeyTips. A pill appears on every item; press it
 | ⌥ A G · ⌥ A U · ⌥ A W | Group · Ungroup · What‑If Analysis |
 | ⌥ N E | Equation |
 
-The Borders letters come in two layouts: **Standard** (the default) and **American**. Switch under menu bar icon ▸ Borders Layout. The full letter list is under **Setup & Shortcuts…**.
+The Borders letters come in two layouts: **Standard** (the default) and **Windows** (the letters Excel for Windows uses). Switch under menu bar icon ▸ Borders Layout. The full letter list is under **Setup & Shortcuts…**.
 
 ## Updates
 
