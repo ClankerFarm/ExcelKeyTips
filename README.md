@@ -74,6 +74,11 @@ ARCHS="arm64 x86_64" ./build.sh   # universal build
 
 You need the Xcode Command Line Tools (`xcode-select --install`). Local builds are signed with the same local certificate as the updater (`tools/sign.sh`). Each push to `main` builds a release automatically (`.github/workflows/release.yml`).
 
+## License
+
+[PolyForm Strict 1.0.0](LICENSE.md): you may download and use the app and its code for any
+noncommercial purpose, but not change it or distribute it.
+
 ## Credits
 
 - Original idea and Hammerspoon script: [jacber01/Excel-mac-keytips](https://github.com/jacber01/Excel-mac-keytips)
