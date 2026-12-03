@@ -214,11 +214,89 @@ final class Updater: NSObject, URLSessionTaskDelegate {
         }
     }
 
+    // MARK: Version picker (beta testers)
+
+    struct Release {
+        let tag: String
+        let build: Int
+        let prerelease: Bool
+        let zipURL: URL
+        let shaURL: URL
+        /// "1.0.7", or "1.0.8 beta" / "1.0.6-perf.1 beta" for a pre-release.
+        var displayName: String {
+            let base = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
+            return prerelease ? "\(base) beta" : base
+        }
+    }
+
+    /// Releases that can be installed, newest first. Filled by `refreshReleasesIfStale()`.
+    private(set) var releases: [Release] = []
+    private var lastReleasesFetch: Date?
+    private var isFetchingReleases = false
+
+    /// Whether `release` is the build that is running now.
+    func isInstalled(_ release: Release) -> Bool {
+        let short = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+        return release.tag == "v\(short)"
+    }
+
+    /// Fetch the release list (stable and pre-releases) at most once per 60 s; calls `onChange` when done.
+    func refreshReleasesIfStale() {
+        guard !isFetchingReleases else { return }
+        if let last = lastReleasesFetch, Date().timeIntervalSince(last) < 60 { return }
+        guard let url = URL(string: "https://api.github.com/repos/\(Updater.repo)/releases?per_page=30") else { return }
+        isFetchingReleases = true
+        let request = makeRequest(url: url, accept: "application/vnd.github+json")
+        session.dataTask(with: request) { [weak self] data, response, _ in
+            var found: [Release]?
+            if (response as? HTTPURLResponse)?.statusCode == 200, let data = data,
+               let list = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] {
+                found = list.compactMap(Updater.release(from:))
+                    .sorted { ($0.build, $0.prerelease ? 0 : 1, $0.tag) > ($1.build, $1.prerelease ? 0 : 1, $1.tag) }
+            }
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.isFetchingReleases = false
+                if let found = found {
+                    self.releases = found
+                    self.lastReleasesFetch = Date()
+                }
+                self.onChange?()
+            }
+        }.resume()
+    }
+
+    private static func release(from json: [String: Any]) -> Release? {
+        guard (json["draft"] as? Bool) != true,
+              let tag = json["tag_name"] as? String,
+              let build = buildNumber(fromTag: tag) else { return nil }
+        var zip: URL?, sha: URL?
+        for asset in json["assets"] as? [[String: Any]] ?? [] {
+            guard let name = asset["name"] as? String,
+                  let urlString = asset["url"] as? String,
+                  let url = URL(string: urlString) else { continue }
+            if name == "ExcelKeyTips.zip" { zip = url }
+            if name == "ExcelKeyTips.zip.sha256" { sha = url }
+        }
+        guard let zipURL = zip, let shaURL = sha else { return nil }
+        return Release(tag: tag, build: build, prerelease: json["prerelease"] as? Bool ?? false,
+                       zipURL: zipURL, shaURL: shaURL)
+    }
+
     // MARK: Install
 
     func install() {
+        install(version: latestVersionString, zipURL: zipAssetURL, shaURL: shaAssetURL)
+    }
+
+    /// Install a specific release from the version picker (newer or older than the installed one).
+    func install(release: Release) {
+        install(version: release.displayName, zipURL: release.zipURL, shaURL: release.shaURL)
+    }
+
+    private func install(version: String?, zipURL: URL?, shaURL: URL?) {
         guard !isInstalling else { return }
-        guard let version = latestVersionString, let zipURL = zipAssetURL, let shaURL = shaAssetURL else {
+        guard let version = version, let zipURL = zipURL, let shaURL = shaURL else {
             showFailure("Update failed: the release has no ExcelKeyTips.zip and ExcelKeyTips.zip.sha256 assets.")
             return
         }

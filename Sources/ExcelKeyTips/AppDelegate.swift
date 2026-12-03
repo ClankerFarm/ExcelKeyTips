@@ -24,6 +24,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let tokenItem = NSMenuItem(title: "GitHub Token\u{2026}", action: #selector(editGitHubToken), keyEquivalent: "")
     private let checkUpdatesItem = NSMenuItem(title: "Check for Updates\u{2026}", action: #selector(checkForUpdates), keyEquivalent: "")
     private let betaItem = NSMenuItem(title: "Receive Beta Updates", action: #selector(toggleBetaUpdates), keyEquivalent: "")
+    private let versionsItem = NSMenuItem(title: "Install Version", action: nil, keyEquivalent: "")
+    private let versionsMenu = NSMenu(title: "Install Version")
     private var trustTimer: Timer?
     private var setupController: SetupWindowController?
 
@@ -94,6 +96,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // GitHub Token… is only for a private repo; the repo is public, so it is left out of the menu.
         menu.addItem(checkUpdatesItem)
         menu.addItem(betaItem)
+        versionsItem.submenu = versionsMenu
+        menu.addItem(versionsItem)
         let about = NSMenuItem(title: "About ExcelKeyTips", action: #selector(showAbout), keyEquivalent: "")
         about.target = self
         menu.addItem(about)
@@ -133,6 +137,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         checkUpdatesItem.title = "Check for Updates\u{2026}"
         checkUpdatesItem.action = #selector(checkForUpdates)
         betaItem.state = updater.betaEnabled ? .on : .off
+        versionsItem.isHidden = !updater.betaEnabled
+        rebuildVersionsMenu()
         if let latest = updater.latestVersionString {
             updateAvailableItem.title = "Update Available \u{2014} Install \(latest)"
         }
@@ -148,6 +154,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         tapStatusItem.isHidden = !dev && monitor.tapState != .failed
         tapStatusSeparator.isHidden = tapStatusItem.isHidden
         updater.checkIfStale()
+        if updater.betaEnabled { updater.refreshReleasesIfStale() }
     }
 
     // MARK: Actions
@@ -289,6 +296,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func installAvailableUpdate() { confirmAndInstall() }
+
+    /// Beta testers: every release (stable and pre-release), newest first; the running one is ticked.
+    private func rebuildVersionsMenu() {
+        versionsMenu.removeAllItems()
+        if updater.releases.isEmpty {
+            let loading = NSMenuItem(title: "Loading versions\u{2026}", action: nil, keyEquivalent: "")
+            loading.isEnabled = false
+            versionsMenu.addItem(loading)
+            return
+        }
+        for (index, release) in updater.releases.enumerated() {
+            let item = NSMenuItem(title: release.displayName, action: #selector(pickVersion(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = index
+            item.state = updater.isInstalled(release) ? .on : .off
+            versionsMenu.addItem(item)
+        }
+    }
+
+    @objc private func pickVersion(_ sender: NSMenuItem) {
+        guard updater.releases.indices.contains(sender.tag) else { return }
+        let release = updater.releases[sender.tag]
+        if updater.isInstalled(release) { return }
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "Install \(release.displayName)?"
+        var info = "ExcelKeyTips will restart."
+        if release.prerelease { info += " This is a beta version and may have bugs." }
+        if release.build < updater.localVersion {
+            info += " It is older than the version you have now; Check for Updates will offer the newer one again."
+        }
+        if release.build < 7 {
+            info += " Versions before 1.0.7 have no beta menu, so you will only get regular updates until you update again."
+        }
+        alert.informativeText = info
+        alert.addButton(withTitle: "Install")
+        alert.addButton(withTitle: "Cancel")
+        if alert.runModal() == .alertFirstButtonReturn { updater.install(release: release) }
+    }
 
     @objc private func toggleBetaUpdates() {
         NSApp.activate(ignoringOtherApps: true)
