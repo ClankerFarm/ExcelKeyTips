@@ -2,6 +2,11 @@ name: release
 # Every push to main that touches the app builds it on a Mac runner and publishes a GitHub Release
 # (v1.0.N) with ExcelKeyTips.dmg (for people), ExcelKeyTips.zip + its SHA-256 (for the in-app updater).
 #
+# Signing: the zip is signed with Ed25519 (tools/release-sign.swift); the app refuses a zip without
+# a valid ExcelKeyTips.zip.sig. The private key is the ED25519_KEY secret of the `release`
+# environment; it is written to a temporary file only for the signing command and never printed.
+# Before publishing, the signature is checked against the public keys built into the app.
+#
 # Beta: a push to the `beta` branch publishes the same thing as a pre-release. Only users who ticked
 # "Receive Beta Updates" in the app's menu are offered it; GitHub's "latest" release never points at one.
 #
@@ -74,6 +79,33 @@ jobs:
           cat ExcelKeyTips.zip.sha256
           mkdir dmg && cp -R ExcelKeyTips.app dmg/ && ln -s /Applications dmg/Applications
           hdiutil create -volname ExcelKeyTips -srcfolder dmg -ov -format UDZO ExcelKeyTips.dmg
+      - name: Sign
+        env:
+          ED25519_KEY: ${{ secrets.ED25519_KEY }}
+        run: |
+          if [ -z "$ED25519_KEY" ]; then
+            echo "::error::ED25519_KEY is missing from the release environment."
+            exit 1
+          fi
+          KEYFILE="$RUNNER_TEMP/ed25519.key"
+          ( umask 077; printf '%s\n' "$ED25519_KEY" > "$KEYFILE" )
+          unset ED25519_KEY
+          if ! swift tools/release-sign.swift sign "$KEYFILE" build/ExcelKeyTips.zip > build/ExcelKeyTips.zip.sig; then
+            rm -f "$KEYFILE"
+            echo "::error::Signing failed."
+            exit 1
+          fi
+          rm -f "$KEYFILE"
+          # A key the app has built in (UpdateKeys.swift) must accept this signature.
+          OK=0
+          for PUB in $(sed -nE 's/^ *"([A-Za-z0-9+\/]{43}=)",$/\1/p' Sources/ExcelKeyTips/UpdateKeys.swift); do
+            if swift tools/release-sign.swift verify "$PUB" build/ExcelKeyTips.zip build/ExcelKeyTips.zip.sig > /dev/null 2>&1; then OK=1; fi
+          done
+          if [ "$OK" != 1 ]; then
+            echo "::error::The signature does not match any key in UpdateKeys.swift. Is ED25519_KEY the right key?"
+            exit 1
+          fi
+          echo "signert, SHA-256 $(cat build/ExcelKeyTips.zip.sha256)"
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -91,4 +123,5 @@ jobs:
             EXTRA=(--latest)
           fi
           gh release create "v$VERSION" build/ExcelKeyTips.dmg build/ExcelKeyTips.zip build/ExcelKeyTips.zip.sha256 \
+            build/ExcelKeyTips.zip.sig \
             --target "$SHA" --title "$VERSION" --notes "${NOTES:-Manual build}" "${EXTRA[@]}"

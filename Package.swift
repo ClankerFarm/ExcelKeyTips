@@ -16,6 +16,12 @@ let package = Package(
                 .linkedFramework("ApplicationServices"),
                 .linkedFramework("ServiceManagement"),
             ]
-        )
+        ),
+        // `swift test`. Uses Swift Testing (in the Command Line Tools), not XCTest.
+        .testTarget(
+            name: "ExcelKeyTipsTests",
+            dependencies: ["ExcelKeyTips"],
+            path: "Tests/ExcelKeyTipsTests"
+        ),
     ]
 )
