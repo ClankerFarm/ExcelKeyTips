@@ -16,7 +16,7 @@ name: release
 # every beta with its number. Older apps compare only N, so they still see each step as an update.
 on:
   push:
-    branches: [main, beta, sikkerhet/release-kanal]  # R4-TEST: remove
+    branches: [main, beta]
     paths: ['Sources/**', 'Resources/**', 'build.sh', 'tools/**', '.github/workflows/release.yml']
 permissions: {}
 concurrency: release
@@ -28,10 +28,6 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: R4-TEST stop (remove)
-        run: |
-          echo 'R4 - the environment let this branch through'
-          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
