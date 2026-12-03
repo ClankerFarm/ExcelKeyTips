@@ -1,9 +1,16 @@
 name: release
 # Every push to main that touches the app builds it on a Mac runner and publishes a GitHub Release
-# (v1.0.<run number>) with ExcelKeyTips.dmg (for people), ExcelKeyTips.zip + its SHA-256 (for the in-app updater).
+# (v1.0.N) with ExcelKeyTips.dmg (for people), ExcelKeyTips.zip + its SHA-256 (for the in-app updater).
+#
+# Beta: a push to the `beta` branch, or running this workflow by hand on any branch other than main
+# (Actions ▸ release ▸ Run workflow), publishes the same thing as a pre-release. Only users who ticked
+# "Receive Beta Updates" in the app's menu are offered it; GitHub's "latest" release never points at one.
+#
+# N is one more than the highest v1.0.N tag so far (pre-releases included), so every build, stable
+# or beta, has a higher number than the one before it.
 on:
   push:
-    branches: [main]
+    branches: [main, beta]
     paths: ['Sources/**', 'Resources/**', 'build.sh', 'tools/**', '.github/workflows/release.yml']
   workflow_dispatch:
 permissions:
@@ -15,10 +22,20 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      - name: Version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          LAST=$(gh release list --limit 200 --json tagName -q '.[].tagName' \
+                 | sed -nE 's/^v1\.0\.([0-9]+).*/\1/p' | sort -n | tail -1)
+          N=$(( ${LAST:-0} + 1 ))
+          if [ "${{ github.ref_name }}" = "main" ]; then BETA=0; else BETA=1; fi
+          echo "BUILD_NUMBER=$N" >> "$GITHUB_ENV"
+          echo "BETA=$BETA" >> "$GITHUB_ENV"
+          echo "Building 1.0.$N (beta=$BETA)"
       - name: Build (universal, unsigned)
         env:
           ARCHS: arm64 x86_64
-          BUILD_NUMBER: ${{ github.run_number }}
           CI_UNSIGNED: '1'
         run: ./build.sh
       - name: Package
@@ -34,5 +51,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           NOTES: ${{ github.event.head_commit.message }}
         run: |
-          gh release create "v1.0.${{ github.run_number }}" build/ExcelKeyTips.dmg build/ExcelKeyTips.zip build/ExcelKeyTips.zip.sha256 \
-            --title "1.0.${{ github.run_number }}" --notes "${NOTES:-Manual build}"
+          N="$BUILD_NUMBER"
+          if [ "$BETA" = "1" ]; then
+            EXTRA=(--prerelease --latest=false); TITLE="1.0.$N beta"
+          else
+            EXTRA=(--latest); TITLE="1.0.$N"
+          fi
+          gh release create "v1.0.$N" build/ExcelKeyTips.dmg build/ExcelKeyTips.zip build/ExcelKeyTips.zip.sha256 \
+            --target "${{ github.sha }}" --title "$TITLE" --notes "${NOTES:-Manual build}" "${EXTRA[@]}"

@@ -4,7 +4,9 @@ import Security
 
 /// GitHub Releases updater. Main-thread API; background work hops back to main.
 final class Updater: NSObject, URLSessionTaskDelegate {
-    static let repo = "jacber01/ExcelKeyTips"
+    static let repo = "ExcelKeyTips/ExcelKeyTips"
+    /// UserDefaults key: when true, pre-releases (published from the `beta` branch) are offered as updates too.
+    static let betaDefaultsKey = "betaUpdates"
     private static let keychainService = "com.jacber01.ExcelKeyTips.github"
     private static let keychainAccount = "token"
     private static let apiHost = "api.github.com"
@@ -12,6 +14,23 @@ final class Updater: NSObject, URLSessionTaskDelegate {
     private(set) var updateAvailable = false
     /// "1.0.N" of the latest release found by the last successful check.
     private(set) var latestVersionString: String?
+    /// Whether that release is a pre-release (beta).
+    private(set) var latestIsBeta = false
+
+    /// Beta channel: also offer GitHub pre-releases.
+    var betaEnabled: Bool {
+        get { UserDefaults.standard.bool(forKey: Updater.betaDefaultsKey) }
+        set {
+            UserDefaults.standard.set(newValue, forKey: Updater.betaDefaultsKey)
+            // Forget the cached result so the next menu open checks the new channel.
+            lastCheck = nil
+            updateAvailable = false
+            latestVersionString = nil
+            latestIsBeta = false
+            zipAssetURL = nil
+            shaAssetURL = nil
+        }
+    }
     private var zipAssetURL: URL?
     private var shaAssetURL: URL?
     private var lastCheck: Date?
@@ -92,8 +111,29 @@ final class Updater: NSObject, URLSessionTaskDelegate {
 
     // MARK: Check
 
+    /// Build number N from a tag like "v1.0.42", or "v1.0.42-perf.1" for a hand-made pre-release.
+    static func buildNumber(fromTag tag: String) -> Int? {
+        let parts = tag.split(separator: ".", maxSplits: 2)
+        guard parts.count == 3 else { return nil }
+        let digits = parts[2].prefix { $0.isNumber }
+        return digits.isEmpty ? nil : Int(digits)
+    }
+
+    /// Stable channel: `releases/latest` (GitHub never returns a pre-release there).
+    /// Beta channel: the newest release of any kind from the release list.
+    private static func pickRelease(from json: Any, beta: Bool) -> [String: Any]? {
+        if !beta { return json as? [String: Any] }
+        let list = json as? [[String: Any]] ?? []
+        return list
+            .filter { ($0["draft"] as? Bool) != true }
+            .filter { buildNumber(fromTag: $0["tag_name"] as? String ?? "") != nil }
+            .max { buildNumber(fromTag: $0["tag_name"] as! String)! < buildNumber(fromTag: $1["tag_name"] as! String)! }
+    }
+
     func check(completion: @escaping (Bool, String?) -> Void) {
-        guard let url = URL(string: "https://api.github.com/repos/\(Updater.repo)/releases/latest") else {
+        let beta = betaEnabled
+        let path = beta ? "releases?per_page=30" : "releases/latest"
+        guard let url = URL(string: "https://api.github.com/repos/\(Updater.repo)/\(path)") else {
             completion(false, "Invalid update URL.")
             return
         }
@@ -103,6 +143,7 @@ final class Updater: NSObject, URLSessionTaskDelegate {
             var available = false
             var errorText: String?
             var tag: String?
+            var isPrerelease = false
             var zipURL: URL?
             var shaURL: URL?
             if let error = error {
@@ -116,9 +157,11 @@ final class Updater: NSObject, URLSessionTaskDelegate {
                     errorText = "GitHub returned HTTP \(http.statusCode)."
                 }
             } else if let data = data,
-                      let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                      let parsed = try? JSONSerialization.jsonObject(with: data),
+                      let json = Updater.pickRelease(from: parsed, beta: beta),
                       let tagName = json["tag_name"] as? String {
                 tag = tagName
+                isPrerelease = json["prerelease"] as? Bool ?? false
                 let assets = json["assets"] as? [[String: Any]] ?? []
                 for asset in assets {
                     guard let name = asset["name"] as? String,
@@ -127,20 +170,27 @@ final class Updater: NSObject, URLSessionTaskDelegate {
                     if name == "ExcelKeyTips.zip" { zipURL = assetURL }
                     if name == "ExcelKeyTips.zip.sha256" { shaURL = assetURL }
                 }
-                let suffix = tagName.split(separator: ".").last.map(String.init) ?? ""
-                if let remote = Int(suffix) {
+                if let remote = Updater.buildNumber(fromTag: tagName) {
                     available = remote > (self?.localVersion ?? 0)
                 } else {
                     errorText = "Unexpected release tag \"\(tagName)\"."
                 }
+            } else if data != nil, beta {
+                errorText = "No releases were found."
             } else {
                 errorText = "Could not read the release information."
             }
             DispatchQueue.main.async {
                 guard let self = self else { return }
+                // The channel was switched while this check ran: drop the stale result.
+                if beta != self.betaEnabled {
+                    completion(false, nil)
+                    return
+                }
                 if errorText == nil, let tag = tag {
-                    let n = tag.split(separator: ".").last.map(String.init) ?? ""
-                    self.latestVersionString = "1.0.\(n)"
+                    let n = Updater.buildNumber(fromTag: tag).map(String.init) ?? "?"
+                    self.latestVersionString = isPrerelease ? "1.0.\(n) beta" : "1.0.\(n)"
+                    self.latestIsBeta = isPrerelease
                     self.zipAssetURL = zipURL
                     self.shaAssetURL = shaURL
                     self.updateAvailable = available

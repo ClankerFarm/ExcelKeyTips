@@ -8,7 +8,7 @@ Excel for Mac can show KeyTips on the ribbon (Option → H → …), but once a 
 
 ## Download
 
-**[⬇ Download the latest ExcelKeyTips.dmg](https://github.com/jacber01/ExcelKeyTips/releases/latest/download/ExcelKeyTips.dmg)**. All versions are on the [Releases](https://github.com/jacber01/ExcelKeyTips/releases) page.
+**[⬇ Download the latest ExcelKeyTips.dmg](https://github.com/ExcelKeyTips/ExcelKeyTips/releases/latest/download/ExcelKeyTips.dmg)**. All versions are on the [Releases](https://github.com/ExcelKeyTips/ExcelKeyTips/releases) page.
 
 1. Open the DMG and drag **ExcelKeyTips** to **Applications**.
 2. The app is not notarized by Apple, so the first launch is blocked. Open it once, then go to **System Settings ▸ Privacy & Security** and click **Open Anyway**.
@@ -47,6 +47,12 @@ The Borders letters come in two layouts: **Standard** (the default) and **Americ
 ## Updates
 
 Use menu bar icon ▸ **Check for Updates…**. When a newer release exists, **Update Available — Install** also appears at the top of the menu. The app downloads the release and checks its SHA‑256 checksum against the one published with it. It then signs the download on your Mac with a local certificate kept in its own keychain, so macOS keeps your Accessibility permission across updates. Finally it restarts itself.
+
+### Beta updates
+
+Want new features before everyone else? Turn on menu bar icon ▸ **Receive Beta Updates**. From then on, Check for Updates also offers beta versions (GitHub pre-releases), and they install the same way as regular updates, with no new download. Turn it off again to go back to regular releases only; you keep the version you have until a newer regular release comes out.
+
+For maintainers: pushing to `main` publishes a regular release. Pushing to the `beta` branch, or running the **release** workflow by hand on any other branch (Actions ▸ release ▸ Run workflow), publishes a beta pre-release that only beta testers are offered.
 
 ## Privacy and footprint
 
