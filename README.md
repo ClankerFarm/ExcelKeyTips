@@ -77,4 +77,4 @@ You need the Xcode Command Line Tools (`xcode-select --install`). Local builds a
 ## Credits
 
 - Original idea and Hammerspoon script: [jacber01/Excel-mac-keytips](https://github.com/jacber01/Excel-mac-keytips)
-- Native app: written by Claude (Anthropic) for jacber01
+- Native app: written by Claude (Anthropic)
