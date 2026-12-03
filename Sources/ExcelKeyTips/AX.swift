@@ -6,6 +6,8 @@ struct AXInfo {
     let role: String?
     let label: String
     let frame: CGRect?
+    /// Only filled when requested with `withChildren: true`.
+    var children: [AXUIElement]? = nil
 }
 
 /// Thin helpers over the C Accessibility API. All calls return nil on any failure.
@@ -45,14 +47,21 @@ enum AX {
         return ""
     }
 
-    /// One IPC round trip for role, label sources and frame. Falls back to single getters if the batch call fails.
-    static func info(_ el: AXUIElement) -> AXInfo {
-        let attrs: [String] = [kAXRoleAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
-                               kAXHelpAttribute, kAXValueAttribute, kAXPositionAttribute, kAXSizeAttribute]
+    private static let infoAttrs: [String] = [kAXRoleAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
+                                              kAXHelpAttribute, kAXValueAttribute, kAXPositionAttribute, kAXSizeAttribute]
+    private static let infoAttrsCF = infoAttrs as CFArray
+    private static let infoAttrsWithChildrenCF = (infoAttrs + [kAXChildrenAttribute]) as CFArray
+
+    /// One IPC round trip for role, label sources and frame (and children with `withChildren`), instead of
+    /// a separate AXChildren call per element while walking the tree. Falls back to single getters if the batch call fails.
+    static func info(_ el: AXUIElement, withChildren: Bool = false) -> AXInfo {
+        let count = infoAttrs.count + (withChildren ? 1 : 0)
         var values: CFArray?
-        let err = AXUIElementCopyMultipleAttributeValues(el, attrs as CFArray, AXCopyMultipleAttributeOptions(rawValue: 0), &values)
-        guard err == .success, let arr = values as [AnyObject]?, arr.count == attrs.count else {
-            return AXInfo(role: AX.role(el), label: AX.label(el), frame: AX.frame(el))
+        let err = AXUIElementCopyMultipleAttributeValues(el, withChildren ? infoAttrsWithChildrenCF : infoAttrsCF,
+                                                         AXCopyMultipleAttributeOptions(rawValue: 0), &values)
+        guard err == .success, let arr = values as [AnyObject]?, arr.count == count else {
+            return AXInfo(role: AX.role(el), label: AX.label(el), frame: AX.frame(el),
+                          children: withChildren ? AX.children(el) : nil)
         }
         func entry(_ i: Int) -> CFTypeRef? {
             let v = arr[i]
@@ -74,7 +83,8 @@ enum AX {
                 rect = CGRect(origin: pt, size: sz)
             }
         }
-        return AXInfo(role: roleStr, label: text, frame: rect)
+        let kids = withChildren ? entry(infoAttrs.count) as? [AXUIElement] : nil
+        return AXInfo(role: roleStr, label: text, frame: rect, children: kids)
     }
 
     static func press(_ el: AXUIElement) {

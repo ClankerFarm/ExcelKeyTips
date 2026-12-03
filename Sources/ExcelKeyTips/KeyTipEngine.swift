@@ -325,14 +325,22 @@ final class KeyTipEngine {
             var container: AXUIElement?
             var isMenu = false
             var summaries: [(name: String, containerFound: Bool, buttonCount: Int, labels: [String], letters: [Character])] = []
-            for ctx in candidates {
-                guard let c = self.findContainer(root: root, ctx: ctx, screens: screens) else {
-                    summaries.append((ctx.name, false, 0, [], []))
-                    continue
+            // One BFS serves every candidate (triggers like "u" and "e" have two). The BFS may stop early once
+            // the first candidate has an open menu; if that candidate yields no items after all, the rest are rescanned.
+            var pending = candidates
+            scan: while !pending.isEmpty {
+                let scan = self.findContainers(root: root, contexts: pending, screens: screens)
+                for (i, ctx) in pending.enumerated() {
+                    if i > 0 && !scan.complete { pending.removeFirst(i); continue scan }
+                    guard let c = scan.containers[i] else {
+                        summaries.append((ctx.name, false, 0, [], []))
+                        continue
+                    }
+                    let result = self.collectItems(container: c, ctx: ctx, screens: screens)
+                    summaries.append((ctx.name, true, result.labels.count, result.labels, result.items.keys.sorted()))
+                    if !result.items.isEmpty { found = result.items; container = c; isMenu = AX.role(c) == kAXMenuRole; break scan }
                 }
-                let result = self.collectItems(container: c, ctx: ctx, screens: screens)
-                summaries.append((ctx.name, true, result.labels.count, result.labels, result.items.keys.sorted()))
-                if !result.items.isEmpty { found = result.items; container = c; isMenu = AX.role(c) == kAXMenuRole; break }
+                break
             }
             DispatchQueue.main.async { [weak self] in
                 guard let self = self else { return }
@@ -514,39 +522,55 @@ final class KeyTipEngine {
         return r
     }
 
-    /// BFS for an AXGroup with enough visible AXMenuButtons, at least one matching the map.
-    private func findContainer(root: AXUIElement, ctx: KeyContext, screens: ScreenMap) -> AXUIElement? {
-        var queue: [AXUIElement] = [root]
+    /// BFS for an AXGroup / AXMenu with enough visible AXMenuButtons, at least one matching the context's map,
+    /// evaluated for every context in one pass. `containers[i]` is the open menu found first for `contexts[i]`,
+    /// else its first matching group. Each element costs one batched AX call: an element's info (with children)
+    /// is read once and reused when it is dequeued. The pass stops early once `contexts[0]` has a menu;
+    /// `complete` is false then, and later entries may be unresolved.
+    private func findContainers(root: AXUIElement, contexts: [KeyContext], screens: ScreenMap) -> (containers: [AXUIElement?], complete: Bool) {
+        var queue: [(el: AXUIElement, info: AXInfo?)] = [(root, nil)]
         var head = 0
         var processed = 0
-        var groupFallback: AXUIElement?
-        while head < queue.count && processed < bfsCap {
+        var menuHit = [AXUIElement?](repeating: nil, count: contexts.count)
+        var groupHit = [AXUIElement?](repeating: nil, count: contexts.count)
+        var complete = true
+        bfs: while head < queue.count && processed < bfsCap {
             processed += 1
-            let el = queue[head]
+            let (el, cached) = queue[head]
             head += 1
-            let elInfo = AX.info(el)
+            let elInfo = cached ?? AX.info(el, withChildren: true)
             let role = elInfo.role
             if role == kAXMenuBarRole { continue }
             if role == kAXMenuRole, !(elInfo.frame.map { screens.isVisible($0) } ?? false) { continue }
-            let kids = AX.children(el)
-            if let kids = kids, role == kAXGroupRole || role == kAXMenuRole {
-                var buttons = 0
-                var matches = 0
-                for ch in kids {
-                    let ci = AX.info(ch)
+            guard let kids = elInfo.children else { continue }
+            var kidInfos: [AXInfo]?
+            if role == kAXGroupRole || role == kAXMenuRole {
+                let infos = kids.map { AX.info($0, withChildren: true) }
+                kidInfos = infos
+                var labels: [String] = []
+                for ci in infos {
                     guard KeyTipEngine.isItemRole(ci.role), let f = ci.frame, screens.isVisible(f) else { continue }
-                    buttons += 1
-                    if KeyMaps.anyLabelMatches(ctx.map, label: ci.label) { matches += 1 }
+                    labels.append(ci.label)
                 }
-                if buttons >= ctx.minButtons && matches >= 1 {
+                for (i, ctx) in contexts.enumerated() where menuHit[i] == nil && labels.count >= ctx.minButtons {
+                    guard labels.contains(where: { KeyMaps.anyLabelMatches(ctx.map, label: $0) }) else { continue }
                     // An open dropdown menu always wins; a matching ribbon/gallery group is only a fallback.
-                    if role == kAXMenuRole { return el }
-                    if groupFallback == nil { groupFallback = el }
+                    if role == kAXMenuRole { menuHit[i] = el } else if groupHit[i] == nil { groupHit[i] = el }
+                }
+                if menuHit[0] != nil {
+                    complete = !menuHit.contains { $0 == nil }
+                    break bfs
                 }
             }
-            if let kids = kids, processed < bfsCap - kids.count { queue.append(contentsOf: kids) }
+            if processed < bfsCap - kids.count {
+                if let infos = kidInfos {
+                    for (k, ci) in zip(kids, infos) { queue.append((k, ci)) }
+                } else {
+                    for k in kids { queue.append((k, nil)) }
+                }
+            }
         }
-        return groupFallback
+        return (contexts.indices.map { menuHit[$0] ?? groupHit[$0] }, complete)
     }
 
     /// DFS (depth <= 4) collecting visible, labelled AXMenuButtons, then assigns letters by best match.
@@ -556,14 +580,14 @@ final class KeyTipEngine {
         var buttons: [(label: String, item: Item)] = []
         func visit(_ el: AXUIElement, _ depth: Int) {
             if depth > depthCap || buttons.count > 64 { return }
-            let info = AX.info(el)
+            let info = AX.info(el, withChildren: true)
             if KeyTipEngine.isItemRole(info.role) {
                 let lbl = info.label
                 if !lbl.isEmpty, let f = info.frame, screens.isVisible(f) {
                     buttons.append((lbl, Item(element: el, frame: f)))
                 }
             }
-            if let kids = AX.children(el) { for k in kids { visit(k, depth + 1) } }
+            if let kids = info.children { for k in kids { visit(k, depth + 1) } }
         }
         visit(container, 0)
 
