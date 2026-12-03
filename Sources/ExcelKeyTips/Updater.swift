@@ -48,6 +48,53 @@ final class Updater: NSObject, URLSessionTaskDelegate {
     /// Installed build number (CFBundleVersion).
     var localVersion: Int { Int(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "") ?? 0 }
 
+    /// Installed version, from CFBundleShortVersionString ("1.0.8" or "1.0.9-beta.2").
+    var localKey: VersionKey {
+        let short = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+        return VersionKey(tag: short) ?? VersionKey(build: localVersion, stable: true, beta: 0)
+    }
+
+    /// Release order: 1.0.8-beta.1 < 1.0.8-beta.2 < 1.0.8 < 1.0.9-beta.1.
+    /// A beta is a test build of the *next* stable version, so the stable release with the same
+    /// number is newer than every beta of it.
+    struct VersionKey: Comparable {
+        let build: Int
+        let stable: Bool
+        let beta: Int
+
+        /// "v1.0.8", "1.0.8", "v1.0.9-beta.2"; any other suffix ("-perf.1") counts as a pre-release.
+        init?(tag: String) {
+            guard let n = Updater.buildNumber(fromTag: tag) else { return nil }
+            let body = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
+            build = n
+            if let dash = body.firstIndex(of: "-") {
+                stable = false
+                beta = Int(body[body.index(after: dash)...].split(separator: ".").last ?? "") ?? 0
+            } else {
+                stable = true
+                beta = 0
+            }
+        }
+
+        init(build: Int, stable: Bool, beta: Int) {
+            self.build = build
+            self.stable = stable
+            self.beta = beta
+        }
+
+        static func < (a: VersionKey, b: VersionKey) -> Bool {
+            if a.build != b.build { return a.build < b.build }
+            if a.stable != b.stable { return !a.stable }
+            return a.beta < b.beta
+        }
+    }
+
+    /// "1.0.8", "1.0.9-beta.2", or "1.0.8 beta" for an older pre-release tagged without a suffix.
+    static func displayName(tag: String, prerelease: Bool) -> String {
+        let base = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
+        return prerelease && !base.contains("-") ? "\(base) beta" : base
+    }
+
     // MARK: Token (Keychain)
 
     private static func tokenQuery() -> [String: Any] {
@@ -126,8 +173,10 @@ final class Updater: NSObject, URLSessionTaskDelegate {
         let list = json as? [[String: Any]] ?? []
         return list
             .filter { ($0["draft"] as? Bool) != true }
-            .filter { buildNumber(fromTag: $0["tag_name"] as? String ?? "") != nil }
-            .max { buildNumber(fromTag: $0["tag_name"] as! String)! < buildNumber(fromTag: $1["tag_name"] as! String)! }
+            .compactMap { r -> (VersionKey, [String: Any])? in
+                VersionKey(tag: r["tag_name"] as? String ?? "").map { ($0, r) }
+            }
+            .max { $0.0 < $1.0 }?.1
     }
 
     func check(completion: @escaping (Bool, String?) -> Void) {
@@ -170,8 +219,8 @@ final class Updater: NSObject, URLSessionTaskDelegate {
                     if name == "ExcelKeyTips.zip" { zipURL = assetURL }
                     if name == "ExcelKeyTips.zip.sha256" { shaURL = assetURL }
                 }
-                if let remote = Updater.buildNumber(fromTag: tagName) {
-                    available = remote > (self?.localVersion ?? 0)
+                if let remote = VersionKey(tag: tagName), let local = self?.localKey {
+                    available = remote > local
                 } else {
                     errorText = "Unexpected release tag \"\(tagName)\"."
                 }
@@ -188,8 +237,7 @@ final class Updater: NSObject, URLSessionTaskDelegate {
                     return
                 }
                 if errorText == nil, let tag = tag {
-                    let n = Updater.buildNumber(fromTag: tag).map(String.init) ?? "?"
-                    self.latestVersionString = isPrerelease ? "1.0.\(n) beta" : "1.0.\(n)"
+                    self.latestVersionString = Updater.displayName(tag: tag, prerelease: isPrerelease)
                     self.latestIsBeta = isPrerelease
                     self.zipAssetURL = zipURL
                     self.shaAssetURL = shaURL
@@ -219,14 +267,12 @@ final class Updater: NSObject, URLSessionTaskDelegate {
     struct Release {
         let tag: String
         let build: Int
+        let key: VersionKey
         let prerelease: Bool
         let zipURL: URL
         let shaURL: URL
-        /// "1.0.7", or "1.0.8 beta" / "1.0.6-perf.1 beta" for a pre-release.
-        var displayName: String {
-            let base = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
-            return prerelease ? "\(base) beta" : base
-        }
+        /// "1.0.7", "1.0.9-beta.2", or "1.0.8 beta" for an older pre-release.
+        var displayName: String { Updater.displayName(tag: tag, prerelease: prerelease) }
     }
 
     /// Releases that can be installed, newest first. Filled by `refreshReleasesIfStale()`.
@@ -252,7 +298,7 @@ final class Updater: NSObject, URLSessionTaskDelegate {
             if (response as? HTTPURLResponse)?.statusCode == 200, let data = data,
                let list = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] {
                 found = list.compactMap(Updater.release(from:))
-                    .sorted { ($0.build, $0.prerelease ? 0 : 1, $0.tag) > ($1.build, $1.prerelease ? 0 : 1, $1.tag) }
+                    .sorted { $0.key != $1.key ? $0.key > $1.key : $0.tag > $1.tag }
             }
             DispatchQueue.main.async {
                 guard let self = self else { return }
@@ -269,7 +315,8 @@ final class Updater: NSObject, URLSessionTaskDelegate {
     private static func release(from json: [String: Any]) -> Release? {
         guard (json["draft"] as? Bool) != true,
               let tag = json["tag_name"] as? String,
-              let build = buildNumber(fromTag: tag) else { return nil }
+              let build = buildNumber(fromTag: tag),
+              let key = VersionKey(tag: tag) else { return nil }
         var zip: URL?, sha: URL?
         for asset in json["assets"] as? [[String: Any]] ?? [] {
             guard let name = asset["name"] as? String,
@@ -279,7 +326,7 @@ final class Updater: NSObject, URLSessionTaskDelegate {
             if name == "ExcelKeyTips.zip.sha256" { sha = url }
         }
         guard let zipURL = zip, let shaURL = sha else { return nil }
-        return Release(tag: tag, build: build, prerelease: json["prerelease"] as? Bool ?? false,
+        return Release(tag: tag, build: build, key: key, prerelease: json["prerelease"] as? Bool ?? false,
                        zipURL: zipURL, shaURL: shaURL)
     }
 

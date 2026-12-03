@@ -324,7 +324,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         alert.messageText = "Install \(release.displayName)?"
         var info = "ExcelKeyTips will restart."
         if release.prerelease { info += " This is a beta version and may have bugs." }
-        if release.build < updater.localVersion {
+        if release.key < updater.localKey {
             info += " It is older than the version you have now; Check for Updates will offer the newer one again."
         }
         if release.build < 7 {
