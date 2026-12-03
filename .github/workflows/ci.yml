@@ -1,0 +1,23 @@
+# Builds the app on every pull request, so a broken build is caught before it reaches main
+# (where release.yml publishes it). The job is named `ci`: the main ruleset requires that check.
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  ci:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check shell scripts parse
+        run: for f in build.sh tools/*.sh; do bash -n "$f"; done
+      - name: Build (unsigned, same script as release)
+        env:
+          CI_UNSIGNED: '1'
+        run: ./build.sh
