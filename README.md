@@ -52,6 +52,8 @@ Use menu bar icon ▸ **Check for Updates…**. When a newer release exists, **U
 
 Want new features before everyone else? Turn on menu bar icon ▸ **Receive Beta Updates**. From then on, Check for Updates also offers beta versions (GitHub pre-releases), and they install the same way as regular updates, with no new download. Turn it off again to go back to regular releases only; you keep the version you have until a newer regular release comes out.
 
+While beta updates are on, menu bar icon ▸ **Install Version** lists every release, betas included, with a tick next to the one you are running. Pick any of them to install it (older ones too), the same way as an update.
+
 For maintainers: pushing to `main` publishes a regular release. Pushing to the `beta` branch, or running the **release** workflow by hand on any other branch (Actions ▸ release ▸ Run workflow), publishes a beta pre-release that only beta testers are offered.
 
 ## Privacy and footprint
