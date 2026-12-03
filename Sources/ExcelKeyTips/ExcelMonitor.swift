@@ -184,7 +184,7 @@ final class ExcelMonitor {
             let controlDown = event.flags.contains(.maskControl)
             // Layout-aware character, unaffected by Option.
             let char = NSEvent(cgEvent: event)?.charactersIgnoringModifiers?.lowercased()
-            let swallowed = engine.handleKeyDown(keyCode: code, char: char, optionDown: optionDown, flags: event.flags)
+            let swallowed = engine.handleKeyDown(keyCode: code, char: char, optionDown: optionDown, flags: event.flags, event: event)
             Diagnostics.shared.log("keyDown keyCode=\(code) char=\(char ?? "nil") optionDown=\(optionDown) cmd=\(commandDown) ctrl=\(controlDown) swallowed=\(swallowed)")
             if swallowed { return nil }
         case .flagsChanged:

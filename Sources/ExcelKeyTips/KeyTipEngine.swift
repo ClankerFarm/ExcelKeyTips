@@ -70,6 +70,13 @@ final class KeyTipEngine {
     private var containerGoneSince: TimeInterval?
     private var keysSinceOptionDown = 0
     private var tipsShownTs: TimeInterval = 0
+    /// Type-ahead: the tip letter typed after a trigger but before the dropdown was found
+    /// (Option-H-B-B in one go). Pressed the moment the scan finds it, without drawing the tips.
+    private var typeAheadLetter: Character?
+    /// The swallowed key events, replayed to Excel if no dropdown turns up in time.
+    private var typeAheadEvents: [CGEvent] = []
+    private var typeAheadGiveUp: DispatchWorkItem?
+    private let typeAheadWindow: TimeInterval = 1.6
 
     // Async scan bookkeeping (all mutated on main only).
     private let scanQueue = DispatchQueue(label: "excelkeytips.ax-scan", qos: .userInteractive)
@@ -104,12 +111,25 @@ final class KeyTipEngine {
     // MARK: Event entry points (called from the event tap; must be fast)
 
     /// Returns true if the key must be swallowed.
-    func handleKeyDown(keyCode: Int, char: String?, optionDown: Bool, flags: CGEventFlags) -> Bool {
+    func handleKeyDown(keyCode: Int, char: String?, optionDown: Bool, flags: CGEventFlags, event: CGEvent? = nil) -> Bool {
         guard enabled else { return false }
         let ts = now
         if keyCode == Key.esc { cancelScanWindow(); return false }
         altIsDown = optionDown
         if optionDown { lastAltDownTs = ts }
+
+        // Type-ahead: a trigger matched and the dropdown is still being found. Keep the scan going,
+        // swallow the key and press the matching item as soon as the scan lands.
+        if !tipsActive, scanWindowActive, triggerMatchedThisWindow, !pendingNames.isEmpty,
+           ts - pendingTs < typeAheadWindow, !Key.nav.contains(keyCode),
+           !flags.contains(.maskCommand), !flags.contains(.maskControl),
+           let c = char, c.count == 1, let up = c.uppercased().first, up.isLetter || up.isNumber {
+            if typeAheadLetter == nil { typeAheadLetter = up }
+            if let copy = event?.copy() { typeAheadEvents.append(copy) }
+            Diagnostics.shared.log("type-ahead letter=\(up) buffered=\(typeAheadEvents.count)")
+            armTypeAheadGiveUp()
+            return true
+        }
         // Any new key invalidates in-flight scans and pending activation retries.
         cancelPendingActivations()
         if tipsActive && (flags.contains(.maskCommand) || flags.contains(.maskControl)) {
@@ -165,6 +185,7 @@ final class KeyTipEngine {
                     if result.valid { valid.append(candidate) }
                 }
                 if !valid.isEmpty {
+                    discardTypeAhead()
                     scheduleActivation(valid.map { $0.name })
                     Diagnostics.shared.requestAXDump(after: 0.8)
                     triggerMatchedThisWindow = true
@@ -261,6 +282,7 @@ final class KeyTipEngine {
 
     func cancelScanWindow() {
         Diagnostics.shared.log("cancelScanWindow")
+        discardTypeAhead()
         Diagnostics.shared.autoScanWindowEnded(triggerMatched: triggerMatchedThisWindow)
         scanWindowActive = false
         scanWorkItem?.cancel()
@@ -269,6 +291,38 @@ final class KeyTipEngine {
         disableWParent = false
         clearTips()
         updateEngaged()
+    }
+
+    // MARK: Type-ahead
+
+    /// Forget buffered keys without sending them (Esc, mouse click, Excel left, tips shown).
+    private func discardTypeAhead() {
+        typeAheadGiveUp?.cancel()
+        typeAheadGiveUp = nil
+        typeAheadLetter = nil
+        typeAheadEvents.removeAll()
+    }
+
+    /// No dropdown was found in time: hand the swallowed keys back to Excel, in order.
+    private func replayTypeAhead() {
+        let events = typeAheadEvents
+        discardTypeAhead()
+        guard !events.isEmpty else { return }
+        Diagnostics.shared.log("type-ahead: no dropdown found; replaying \(events.count) key(s)")
+        cancelScanWindow()   // disengage first, so the replayed keys pass straight through the tap
+        for e in events { e.post(tap: .cgSessionEventTap) }
+    }
+
+    private func armTypeAheadGiveUp() {
+        guard typeAheadGiveUp == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            self.typeAheadGiveUp = nil
+            if !self.tipsActive && self.typeAheadLetter != nil { self.replayTypeAhead() }
+        }
+        typeAheadGiveUp = work
+        let left = max(0.05, typeAheadWindow - (now - pendingTs))
+        DispatchQueue.main.asyncAfter(deadline: .now() + left, execute: work)
     }
 
     private func cancelPendingActivations() {
@@ -388,6 +442,17 @@ final class KeyTipEngine {
         guard !tipsActive else { Diagnostics.shared.log("activateKeytips result ignored: tips already active"); return }
         guard let cont = container else { Diagnostics.shared.log("activateKeytips result ignored: no container found"); return }
         guard !found.isEmpty else { Diagnostics.shared.log("activateKeytips result ignored: no tips assigned"); return }
+        if let letter = typeAheadLetter {
+            if let item = found[letter] {
+                // Typed ahead: press straight away, never draw the tips.
+                Diagnostics.shared.log("type-ahead press letter=\(letter) (tips not drawn)")
+                cancelScanWindow()
+                press(item, container: cont)
+                return
+            }
+            Diagnostics.shared.log("type-ahead letter=\(letter) is not a tip here; showing tips")
+            discardTypeAhead()
+        }
         items = found
         activeContainer = cont
         containerIsMenu = isMenu
