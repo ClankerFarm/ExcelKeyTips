@@ -29,7 +29,9 @@ jobs:
       contents: write
     steps:
       - name: R4-TEST stop (remove)
-        run: echo 'R4: the environment let this branch through'; exit 1
+        run: |
+          echo 'R4 - the environment let this branch through'
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
