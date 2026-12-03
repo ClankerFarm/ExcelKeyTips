@@ -71,6 +71,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           NOTES: ${{ github.event.head_commit.message }}
         run: |
+          # A tag left behind by a deleted release would make gh attach this build to that old commit.
+          if git ls-remote --exit-code --tags origin "refs/tags/v$VERSION" >/dev/null; then
+            echo "::error::Tag v$VERSION already exists (left from a deleted release?). Delete the tag, then re-run."
+            exit 1
+          fi
           if [ "$BETA" = "1" ]; then
             EXTRA=(--prerelease --latest=false)
           else
