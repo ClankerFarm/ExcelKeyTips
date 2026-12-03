@@ -27,20 +27,37 @@ The app lives in the menu bar (a keyboard icon) and does nothing until Excel is 
 
 Open a dropdown with Excel's own KeyTips. A pill appears on every item; press its letter. Menus you open with the mouse are left alone.
 
-| Keys | Dropdown |
-|---|---|
-| ⌥ H B | Borders |
-| ⌥ H O | Format (row height, column width, sheets) |
-| ⌥ H I · ⌥ H D | Insert · Delete |
-| ⌥ H M | Merge & Center |
-| ⌥ H V · ⌥ H C | Paste options · Copy |
-| ⌥ H U | AutoSum |
-| ⌥ H E | Clear |
-| ⌥ H S | Sort & Filter |
-| ⌥ H F Q · ⌥ H F I · ⌥ H F D | Orientation · Fill · Find & Select |
-| ⌥ W F | Freeze Panes |
-| ⌥ A G · ⌥ A U · ⌥ A W | Group · Ungroup · What‑If Analysis |
-| ⌥ N E | Equation |
+The keys follow Excel for Windows: where Windows uses Alt, press Option. Letters that open a submenu (Conditional Formatting ▸ Highlight Cells Rules, Format ▸ Hide & Unhide, …) show the submenu's letters next.
+
+| Tab | Keys | Dropdown |
+|---|---|---|
+| Home | ⌥ H B | Borders |
+| | ⌥ H O · ⌥ H O U | Format · Hide & Unhide |
+| | ⌥ H I · ⌥ H D | Insert · Delete |
+| | ⌥ H V · ⌥ H C | Paste options · Copy |
+| | ⌥ H 3 · ⌥ H H · ⌥ H F C | Underline · Fill Color · Font Color |
+| | ⌥ H W · ⌥ H M · ⌥ H F Q | Wrap Text · Merge & Center · Orientation |
+| | ⌥ H N · ⌥ H A N | Number Format · Accounting |
+| | ⌥ H L (H, T, D, S, I, C) | Conditional Formatting and its submenus |
+| | ⌥ H T · ⌥ H J | Format as Table · Cell Styles |
+| | ⌥ H U · ⌥ H F I · ⌥ H E | AutoSum · Fill · Clear |
+| | ⌥ H S · ⌥ H F D | Sort & Filter · Find & Select |
+| Insert | ⌥ N P (I, O) · ⌥ N F F · ⌥ N F P | Pictures · Forms · From Picture |
+| | ⌥ N S 3 · ⌥ N M 1 · ⌥ N S C | 3D Models · SmartArt · Screenshot |
+| | ⌥ N Z K · ⌥ N E | Sparklines · Equation |
+| Page Layout | ⌥ P T H · ⌥ P T C · ⌥ P T F | Themes · Colors · Fonts |
+| | ⌥ P M · ⌥ P O · ⌥ P S Z | Margins · Orientation · Size |
+| | ⌥ P R · ⌥ P B · ⌥ P W · ⌥ P H | Print Area · Breaks · Width · Height |
+| Formulas | ⌥ M U · ⌥ M R/I/L/T/E/O/G · ⌥ M Q | AutoSum · function lists · More Functions |
+| | ⌥ M M · ⌥ M S · ⌥ M A | Define Name · Use in Formula · Remove Arrows |
+| | ⌥ M K · ⌥ M X | Error Checking · Calculation Options |
+| Data | ⌥ A P N · ⌥ A F 1 · ⌥ A R | Get Data · Data from Picture · Refresh |
+| | ⌥ A V · ⌥ A W | Data Validation · What‑If Analysis |
+| | ⌥ A G · ⌥ A U | Group · Ungroup |
+| Review | ⌥ R T | Notes |
+| View | ⌥ W F · ⌥ W V C · ⌥ W M | Freeze Panes · Focus Cell · Macros |
+
+**Narrow windows.** When the Excel window is too narrow, the ribbon folds groups such as Font into a single button, and the dropdown opens inside a small popover. After you pick an item, ExcelKeyTips closes that popover too. This works whether you pick with a letter or with the arrow keys and Return, as long as the dropdown was opened with KeyTips.
 
 The Borders letters come in two layouts: **Standard** (the default) and **Windows** (the letters Excel for Windows uses). Switch under menu bar icon ▸ Borders Layout. The full letter list is under **Setup & Shortcuts…**.
 
