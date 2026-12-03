@@ -4,7 +4,10 @@ import Security
 
 /// GitHub Releases updater. Main-thread API; background work hops back to main.
 final class Updater: NSObject, URLSessionTaskDelegate {
-    static let repo = "ExcelKeyTips/ExcelKeyTips"
+    static let repo = "ClankerFarm/ExcelKeyTips"
+    /// Ed25519 public keys (raw 32 bytes, base64) an update zip may be signed with; listed in
+    /// UpdateKeys.swift. Normally one; two only while a key is being rotated (SECURITY.md).
+    static let publicKeys = updatePublicKeys
     /// UserDefaults key: when true, pre-releases (published from the `beta` branch) are offered as updates too.
     static let betaDefaultsKey = "betaUpdates"
     private static let keychainService = "com.jacber01.ExcelKeyTips.github"
@@ -29,10 +32,12 @@ final class Updater: NSObject, URLSessionTaskDelegate {
             latestIsBeta = false
             zipAssetURL = nil
             shaAssetURL = nil
+            sigAssetURL = nil
         }
     }
     private var zipAssetURL: URL?
     private var shaAssetURL: URL?
+    private var sigAssetURL: URL?
     private var lastCheck: Date?
     private var isChecking = false
     private var isInstalling = false
@@ -166,13 +171,14 @@ final class Updater: NSObject, URLSessionTaskDelegate {
         return digits.isEmpty ? nil : Int(digits)
     }
 
-    /// Stable channel: `releases/latest` (GitHub never returns a pre-release there).
-    /// Beta channel: the newest release of any kind from the release list.
-    private static func pickRelease(from json: Any, beta: Bool) -> [String: Any]? {
+    /// Stable channel: `releases/latest` (GitHub never returns a pre-release there); if it is not
+    /// signed, installing it is refused with a message.
+    /// Beta channel: the newest signed release of any kind from the release list.
+    static func pickRelease(from json: Any, beta: Bool) -> [String: Any]? {
         if !beta { return json as? [String: Any] }
         let list = json as? [[String: Any]] ?? []
         return list
-            .filter { ($0["draft"] as? Bool) != true }
+            .filter { ($0["draft"] as? Bool) != true && assetURL(named: sigAssetName, in: $0) != nil }
             .compactMap { r -> (VersionKey, [String: Any])? in
                 VersionKey(tag: r["tag_name"] as? String ?? "").map { ($0, r) }
             }
@@ -195,6 +201,7 @@ final class Updater: NSObject, URLSessionTaskDelegate {
             var isPrerelease = false
             var zipURL: URL?
             var shaURL: URL?
+            var sigURL: URL?
             if let error = error {
                 errorText = error.localizedDescription
             } else if let http = response as? HTTPURLResponse, http.statusCode != 200 {
@@ -211,14 +218,9 @@ final class Updater: NSObject, URLSessionTaskDelegate {
                       let tagName = json["tag_name"] as? String {
                 tag = tagName
                 isPrerelease = json["prerelease"] as? Bool ?? false
-                let assets = json["assets"] as? [[String: Any]] ?? []
-                for asset in assets {
-                    guard let name = asset["name"] as? String,
-                          let urlString = asset["url"] as? String,
-                          let assetURL = URL(string: urlString) else { continue }
-                    if name == "ExcelKeyTips.zip" { zipURL = assetURL }
-                    if name == "ExcelKeyTips.zip.sha256" { shaURL = assetURL }
-                }
+                zipURL = Updater.assetURL(named: Updater.zipAssetName, in: json)
+                shaURL = Updater.assetURL(named: Updater.shaAssetName, in: json)
+                sigURL = Updater.assetURL(named: Updater.sigAssetName, in: json)
                 if let remote = VersionKey(tag: tagName), let local = self?.localKey {
                     available = remote > local
                 } else {
@@ -241,6 +243,7 @@ final class Updater: NSObject, URLSessionTaskDelegate {
                     self.latestIsBeta = isPrerelease
                     self.zipAssetURL = zipURL
                     self.shaAssetURL = shaURL
+                    self.sigAssetURL = sigURL
                     self.updateAvailable = available
                 }
                 completion(available, errorText)
@@ -271,6 +274,7 @@ final class Updater: NSObject, URLSessionTaskDelegate {
         let prerelease: Bool
         let zipURL: URL
         let shaURL: URL
+        let sigURL: URL
         /// "1.0.7", "1.0.9-beta.2", or "1.0.8 beta" for an older pre-release.
         var displayName: String { Updater.displayName(tag: tag, prerelease: prerelease) }
     }
@@ -297,8 +301,7 @@ final class Updater: NSObject, URLSessionTaskDelegate {
             var found: [Release]?
             if (response as? HTTPURLResponse)?.statusCode == 200, let data = data,
                let list = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] {
-                found = list.compactMap(Updater.release(from:))
-                    .sorted { $0.key != $1.key ? $0.key > $1.key : $0.tag > $1.tag }
+                found = Updater.installableReleases(from: list)
             }
             DispatchQueue.main.async {
                 guard let self = self else { return }
@@ -312,39 +315,71 @@ final class Updater: NSObject, URLSessionTaskDelegate {
         }.resume()
     }
 
+    /// The releases the version picker offers, newest first: not drafts, and with a zip, a
+    /// checksum and a signature. Releases from before signing began are left out.
+    static func installableReleases(from list: [[String: Any]]) -> [Release] {
+        list.compactMap(release(from:))
+            .sorted { $0.key != $1.key ? $0.key > $1.key : $0.tag > $1.tag }
+    }
+
     private static func release(from json: [String: Any]) -> Release? {
         guard (json["draft"] as? Bool) != true,
               let tag = json["tag_name"] as? String,
               let build = buildNumber(fromTag: tag),
-              let key = VersionKey(tag: tag) else { return nil }
-        var zip: URL?, sha: URL?
-        for asset in json["assets"] as? [[String: Any]] ?? [] {
-            guard let name = asset["name"] as? String,
-                  let urlString = asset["url"] as? String,
-                  let url = URL(string: urlString) else { continue }
-            if name == "ExcelKeyTips.zip" { zip = url }
-            if name == "ExcelKeyTips.zip.sha256" { sha = url }
-        }
-        guard let zipURL = zip, let shaURL = sha else { return nil }
+              let key = VersionKey(tag: tag),
+              let zipURL = assetURL(named: zipAssetName, in: json),
+              let shaURL = assetURL(named: shaAssetName, in: json),
+              let sigURL = assetURL(named: sigAssetName, in: json) else { return nil }
         return Release(tag: tag, build: build, key: key, prerelease: json["prerelease"] as? Bool ?? false,
-                       zipURL: zipURL, shaURL: shaURL)
+                       zipURL: zipURL, shaURL: shaURL, sigURL: sigURL)
+    }
+
+    static let zipAssetName = "ExcelKeyTips.zip"
+    static let shaAssetName = "ExcelKeyTips.zip.sha256"
+    static let sigAssetName = "ExcelKeyTips.zip.sig"
+
+    /// API URL of the release asset called `name`, if the release has one.
+    private static func assetURL(named name: String, in release: [String: Any]) -> URL? {
+        for asset in release["assets"] as? [[String: Any]] ?? [] where asset["name"] as? String == name {
+            if let text = asset["url"] as? String { return URL(string: text) }
+        }
+        return nil
+    }
+
+    // MARK: Signature
+
+    /// Nil when `signature` (the .sig file, or nil if the release has none) is a valid signature
+    /// of `zip` by one of `publicKeys`; otherwise the message shown to the user.
+    static func signatureProblem(zip: Data, signature: Data?, publicKeys: [String] = Updater.publicKeys) -> String? {
+        guard let signature = signature else {
+            return "Update refused: the release is not signed, so the app cannot tell that it is genuine."
+        }
+        if publicKeys.contains(where: { UpdateSignature.verify(data: zip, signature: signature, publicKey: $0) }) {
+            return nil
+        }
+        return "Update refused: the release's signature is not valid. The file may have been changed after it was published."
     }
 
     // MARK: Install
 
     func install() {
-        install(version: latestVersionString, zipURL: zipAssetURL, shaURL: shaAssetURL)
+        install(version: latestVersionString, zipURL: zipAssetURL, shaURL: shaAssetURL, sigURL: sigAssetURL)
     }
 
     /// Install a specific release from the version picker (newer or older than the installed one).
     func install(release: Release) {
-        install(version: release.displayName, zipURL: release.zipURL, shaURL: release.shaURL)
+        install(version: release.displayName, zipURL: release.zipURL, shaURL: release.shaURL, sigURL: release.sigURL)
     }
 
-    private func install(version: String?, zipURL: URL?, shaURL: URL?) {
+    /// Download the zip, check its SHA-256, check its signature, then run install-update.sh.
+    private func install(version: String?, zipURL: URL?, shaURL: URL?, sigURL: URL?) {
         guard !isInstalling else { return }
         guard let version = version, let zipURL = zipURL, let shaURL = shaURL else {
             showFailure("Update failed: the release has no ExcelKeyTips.zip and ExcelKeyTips.zip.sha256 assets.")
+            return
+        }
+        guard let sigURL = sigURL else {
+            showFailure(Updater.signatureProblem(zip: Data(), signature: nil) ?? "Update refused.")
             return
         }
         isInstalling = true
@@ -376,7 +411,7 @@ final class Updater: NSObject, URLSessionTaskDelegate {
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 if let zip = movedZip {
-                    self.fetchChecksum(shaURL: shaURL, zip: zip)
+                    self.fetchChecksum(shaURL: shaURL, sigURL: sigURL, zip: zip)
                 } else {
                     self.fail(errorText ?? "Update failed.")
                 }
@@ -385,7 +420,7 @@ final class Updater: NSObject, URLSessionTaskDelegate {
         zipTask.resume()
     }
 
-    private func fetchChecksum(shaURL: URL, zip: URL) {
+    private func fetchChecksum(shaURL: URL, sigURL: URL, zip: URL) {
         let request = makeRequest(url: shaURL, accept: "application/octet-stream")
         let task = session.dataTask(with: request) { [weak self] data, response, error in
             var expected: String?
@@ -410,6 +445,33 @@ final class Updater: NSObject, URLSessionTaskDelegate {
                     self.fail(errorText)
                 } else if actual == nil || actual != expected {
                     self.fail("Update failed: checksum mismatch")
+                } else {
+                    self.fetchSignature(sigURL: sigURL, zip: zip)
+                }
+            }
+        }
+        task.resume()
+    }
+
+    private func fetchSignature(sigURL: URL, zip: URL) {
+        statusLabel?.stringValue = "Checking signature\u{2026}"
+        let request = makeRequest(url: sigURL, accept: "application/octet-stream")
+        let task = session.dataTask(with: request) { [weak self] data, response, error in
+            var problem: String?
+            if let error = error {
+                problem = "Update failed: \(error.localizedDescription)"
+            } else if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+                problem = "Update failed: signature download returned HTTP \(http.statusCode)."
+            } else if let zipData = try? Data(contentsOf: zip, options: .mappedIfSafe) {
+                problem = Updater.signatureProblem(zip: zipData, signature: data ?? Data())
+            } else {
+                problem = "Update failed: the downloaded file is unreadable."
+            }
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if let problem = problem {
+                    try? FileManager.default.removeItem(at: zip.deletingLastPathComponent())
+                    self.fail(problem)
                 } else {
                     self.runInstaller(zip: zip)
                 }
