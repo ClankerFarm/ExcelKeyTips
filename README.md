@@ -63,13 +63,15 @@ The Borders letters come in two layouts: **Standard** (the default) and **Window
 
 ## Updates
 
-Use menu bar icon ▸ **Check for Updates…**. When a newer release exists, **Update Available — Install** also appears at the top of the menu. The app downloads the official release, verifies its checksum, installs it and restarts itself. Your Accessibility permission is kept across updates.
+Use menu bar icon ▸ **Check for Updates…**. When a newer release exists, **Update Available — Install** also appears at the top of the menu. The app downloads the official release, verifies its checksum and its signature, installs it and restarts itself. Your Accessibility permission is kept across updates.
 
 ### Beta updates
 
 Want new features before everyone else? Turn on menu bar icon ▸ **Receive Beta Updates**. From then on, Check for Updates also offers beta versions, and they install the same way as regular updates. Turn it off again to go back to regular releases only; you keep the version you have until a newer regular release comes out.
 
-While beta updates are on, menu bar icon ▸ **Install Version** lists every release, betas included, with a tick next to the one you are running. Pick any of them to install it.
+While beta updates are on, menu bar icon ▸ **Install Version** lists every signed release, betas included, with a tick next to the one you are running. Pick any of them to install it. Versions from before updates were signed are not listed.
+
+The app installs only releases signed with the project's key. If a release is missing its signature or the signature does not match, the app says so and installs nothing.
 
 ## Privacy
 

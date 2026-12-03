@@ -2,7 +2,13 @@
 
 - Language: Swift 5.9, macOS 13+, AppKit menu-bar app. No external dependencies.
 - Build: `./build.sh` (local signing), `CI_UNSIGNED=1 ./build.sh` (ad-hoc, as in CI).
-- Formatter and tests: none yet. CI builds the app on every pull request.
+- Tests: `swift test` (Swift Testing; update signature and release filter). No formatter yet.
+  CI runs the tests and builds the app on every pull request. With only the Command Line Tools
+  (no Xcode), `swift test` may fail with "plugin for module 'TestingMacros' not found"; then run
+  `swift test -Xswiftc -plugin-path -Xswiftc /Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing`.
+- Updates are Ed25519-signed; the app refuses a zip without a valid `.sig`. Key handling and
+  rotation: `SECURITY.md`; public keys in `Sources/ExcelKeyTips/UpdateKeys.swift`. Never handle the
+  private key yourself.
 - Every push to `main` that touches `Sources/`, `Resources/`, `build.sh`, `tools/` or
   `.github/workflows/release.yml` publishes a release to users. Changes there go through a pull
   request, and you ask before merging.

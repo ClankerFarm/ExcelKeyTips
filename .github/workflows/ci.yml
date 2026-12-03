@@ -17,6 +17,20 @@ jobs:
           persist-credentials: false
       - name: Check shell scripts parse
         run: for f in build.sh tools/*.sh; do bash -n "$f"; done
+      - name: Tests (signature checks and release filter)
+        run: swift test
+      - name: Signing tool round trip (throwaway key)
+        run: |
+          D=$(mktemp -d)
+          swift tools/release-sign.swift keygen "$D/priv" "$D/pub"
+          printf 'made-up release\n' > "$D/file"
+          swift tools/release-sign.swift sign "$D/priv" "$D/file" > "$D/file.sig"
+          swift tools/release-sign.swift verify "$(cat "$D/pub")" "$D/file" "$D/file.sig"
+          printf 'changed\n' >> "$D/file"
+          if swift tools/release-sign.swift verify "$(cat "$D/pub")" "$D/file" "$D/file.sig" 2>/dev/null; then
+            echo "::error::A changed file passed verification."; exit 1
+          fi
+          rm -rf "$D"
       - name: Build (unsigned, same script as release)
         env:
           CI_UNSIGNED: '1'

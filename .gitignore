@@ -3,3 +3,4 @@ build/
 diagnostics/
 .snapshots/
 .DS_Store
+.build/
