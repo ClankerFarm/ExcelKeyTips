@@ -1,0 +1,43 @@
+# Temporary (branch spike/ed25519, never merged): proves that signing on the macos-15 runner and
+# the app's UpdateSignature agree on the format. Makes a throwaway key pair inside the job, signs
+# the built zip and uploads zip, signature and PUBLIC key as an artifact. Publishes no release.
+name: spike-ed25519
+on:
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  sign:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Local cases (S1 and neighbours)
+        run: tools/spike-verify/test.sh
+      - name: Build (unsigned, same script as release)
+        env:
+          CI_UNSIGNED: '1'
+        run: ./build.sh
+      - name: Package and sign with a throwaway key
+        run: |
+          cd build
+          ditto -c -k --keepParent ExcelKeyTips.app ExcelKeyTips.zip
+          swift ../tools/release-sign.swift keygen "$RUNNER_TEMP/priv.key" spike-public.key
+          swift ../tools/release-sign.swift sign "$RUNNER_TEMP/priv.key" ExcelKeyTips.zip > ExcelKeyTips.zip.sig
+          rm -f "$RUNNER_TEMP/priv.key"
+          echo "signert, SHA-256 $(shasum -a 256 ExcelKeyTips.zip | cut -d' ' -f1)"
+      - name: Verify in CI with the app's code
+        run: |
+          swiftc -o "$RUNNER_TEMP/verify" Sources/ExcelKeyTips/UpdateSignature.swift tools/spike-verify/main.swift
+          "$RUNNER_TEMP/verify" build/ExcelKeyTips.zip build/ExcelKeyTips.zip.sig build/spike-public.key
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: spike-ed25519
+          path: |
+            build/ExcelKeyTips.zip
+            build/ExcelKeyTips.zip.sig
+            build/spike-public.key
+          retention-days: 7
