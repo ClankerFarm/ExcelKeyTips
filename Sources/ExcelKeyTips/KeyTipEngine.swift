@@ -9,6 +9,24 @@ private enum Key {
     static let nav: Set<Int> = [ret, enter, tab, left, right, down, up, delete, forwardDelete]
 }
 
+/// Lets the main thread stop a background BFS between two AX calls. DispatchWorkItem.cancel() cannot
+/// stop a block that is already running, so the BFS polls this instead.
+private final class ScanGate {
+    private let lock = NSLock()
+    private var liveGen = 0
+    private var fastPathGen: Int?
+
+    func setGeneration(_ g: Int) { lock.lock(); liveGen = g; lock.unlock() }
+    /// A menu-opened fast path owns this generation: any BFS for it steps aside.
+    func fastPathStarted(_ g: Int) { lock.lock(); fastPathGen = g; lock.unlock() }
+    /// Fast path found nothing usable: later BFS retries may run again.
+    func fastPathFinished(_ g: Int) { lock.lock(); if fastPathGen == g { fastPathGen = nil }; lock.unlock() }
+    func bfsShouldStop(_ g: Int) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return liveGen != g || fastPathGen == g
+    }
+}
+
 /// The KeyTips state machine (port of the Lua logic). Main-thread only.
 final class KeyTipEngine {
     private struct Item {
@@ -55,7 +73,8 @@ final class KeyTipEngine {
 
     // Async scan bookkeeping (all mutated on main only).
     private let scanQueue = DispatchQueue(label: "excelkeytips.ax-scan", qos: .userInteractive)
-    private var generation = 0
+    private var generation = 0 { didSet { scanGate.setGeneration(generation) } }
+    private let scanGate = ScanGate()
     private var scanInFlightGen: Int?
     private var tipsSerial = 0
     private var checkInFlight = false
@@ -319,24 +338,38 @@ final class KeyTipEngine {
 
         scanInFlightGen = gen
         Diagnostics.shared.log("activateKeytips guards passed; scan queued contexts=\(candidates.map(\.name).joined(separator: ","))")
+        let gate = scanGate
+        let queuedAt = now
         scanQueue.async { [weak self] in
             guard let self = self else { return }
+            let startedAt = ProcessInfo.processInfo.systemUptime
             var found: [Character: Item] = [:]
             var container: AXUIElement?
             var isMenu = false
+            var aborted = false
+            var visited = 0
             var summaries: [(name: String, containerFound: Bool, buttonCount: Int, labels: [String], letters: [Character])] = []
             for ctx in candidates {
-                guard let c = self.findContainer(root: root, ctx: ctx, screens: screens) else {
+                if gate.bfsShouldStop(gen) { aborted = true; break }
+                let hit = self.findContainer(root: root, ctx: ctx, screens: screens, shouldStop: { gate.bfsShouldStop(gen) })
+                visited += hit.visited
+                if hit.aborted { aborted = true; break }
+                guard let c = hit.container else {
                     summaries.append((ctx.name, false, 0, [], []))
                     continue
                 }
-                let result = self.collectItems(container: c, ctx: ctx, screens: screens)
-                summaries.append((ctx.name, true, result.labels.count, result.labels, result.items.keys.sorted()))
-                if !result.items.isEmpty { found = result.items; container = c; isMenu = AX.role(c) == kAXMenuRole; break }
+                let buttons = self.gatherButtons(container: c, screens: screens)
+                let items = KeyTipEngine.assign(buttons.buttons, ctx: ctx)
+                summaries.append((ctx.name, true, buttons.buttons.count, buttons.buttons.map { $0.label }, items.keys.sorted()))
+                if !items.isEmpty { found = items; container = c; isMenu = hit.role == kAXMenuRole; break }
             }
+            let doneAt = ProcessInfo.processInfo.systemUptime
             DispatchQueue.main.async { [weak self] in
                 guard let self = self else { return }
                 if self.scanInFlightGen == gen { self.scanInFlightGen = nil }
+                Diagnostics.shared.log(String(format: "BFS scan %@: waited %.0f ms, ran %.0f ms, visited %d",
+                                              aborted ? "aborted" : "done", (startedAt - queuedAt) * 1000,
+                                              (doneAt - startedAt) * 1000, visited))
                 for summary in summaries {
                     let labels = summary.labels.prefix(20).joined(separator: " | ")
                     let letters = String(summary.letters)
@@ -384,24 +417,34 @@ final class KeyTipEngine {
         let all = KeyMaps.contexts(layout: layout)
         let candidates = pendingNames.compactMap { n in all.first { $0.name == n } }
         let screens = ScreenMap()
+        let gate = scanGate
+        // A BFS already running for this sequence stops at its next AX call, so this read of the
+        // menu waits for at most one call instead of a whole scan.
+        gate.fastPathStarted(gen)
+        let notifiedAt = now
         scanQueue.async { [weak self] in
             guard let self = self else { return }
+            let startedAt = ProcessInfo.processInfo.systemUptime
+            // Read the menu once, then score it against each candidate context without more AX calls.
+            let buttons = self.gatherButtons(container: menu, screens: screens)
             var found: [Character: Item] = [:]
             var summary = "no usable context"
             for ctx in candidates {
-                let result = self.collectItems(container: menu, ctx: ctx, screens: screens)
-                if !result.items.isEmpty && result.labels.count >= ctx.minButtons {
-                    found = result.items
-                    summary = "context=\(ctx.name) items=\(result.labels.count) letters=\(String(result.items.keys.sorted()))"
+                let items = KeyTipEngine.assign(buttons.buttons, ctx: ctx)
+                if !items.isEmpty && buttons.buttons.count >= ctx.minButtons {
+                    found = items
+                    summary = "context=\(ctx.name) items=\(buttons.buttons.count) letters=\(String(items.keys.sorted()))"
                     break
                 }
-                summary = "context=\(ctx.name) rejected items=\(result.labels.count) letters=\(result.items.count)"
+                summary = "context=\(ctx.name) rejected items=\(buttons.buttons.count) letters=\(items.count)"
             }
-            let isMenu = found.isEmpty ? false : AX.role(menu) == kAXMenuRole
+            let isMenu = buttons.rootRole == kAXMenuRole
+            let doneAt = ProcessInfo.processInfo.systemUptime
             DispatchQueue.main.async { [weak self] in
                 guard let self = self else { return }
-                Diagnostics.shared.log("menuOpened fast path: \(summary)")
-                if found.isEmpty { return }
+                Diagnostics.shared.log(String(format: "menuOpened fast path: %@ (waited %.0f ms, ran %.0f ms)",
+                                              summary, (startedAt - notifiedAt) * 1000, (doneAt - startedAt) * 1000))
+                if found.isEmpty { gate.fastPathFinished(gen); return }
                 self.applyScanResult(gen: gen, found: found, container: menu, containerIsMenu: isMenu, screens: screens)
             }
         }
@@ -469,7 +512,10 @@ final class KeyTipEngine {
             AX.press(el)
             queue.asyncAfter(deadline: .now() + 0.2) {
             var stillOpen = false
-            if let c = container, AX.role(c) != nil, let f = AX.frame(c), f.width > 1, f.height > 1 { stillOpen = true }
+            if let c = container {
+                let ci = AX.info(c)
+                if ci.role != nil, let f = ci.frame, f.width > 1, f.height > 1 { stillOpen = true }
+            }
             var hitIsItem = false
             if stillOpen {
                 var hit: AXUIElement?
@@ -515,58 +561,76 @@ final class KeyTipEngine {
     }
 
     /// BFS for an AXGroup with enough visible AXMenuButtons, at least one matching the map.
-    private func findContainer(root: AXUIElement, ctx: KeyContext, screens: ScreenMap) -> AXUIElement? {
-        var queue: [AXUIElement] = [root]
+    /// Each element is read with one batched AX call (children included). Children of a group or menu
+    /// are read once while checking their parent and carry that info into the queue, so nothing is
+    /// read twice. `shouldStop` is polled before every AX call.
+    private func findContainer(root: AXUIElement, ctx: KeyContext, screens: ScreenMap,
+                               shouldStop: () -> Bool) -> (container: AXUIElement?, role: String?, aborted: Bool, visited: Int) {
+        var queue: [(element: AXUIElement, info: AXInfo?)] = [(root, nil)]
         var head = 0
         var processed = 0
         var groupFallback: AXUIElement?
         while head < queue.count && processed < bfsCap {
+            if shouldStop() { return (nil, nil, true, processed) }
             processed += 1
-            let el = queue[head]
+            let (el, known) = queue[head]
             head += 1
-            let elInfo = AX.info(el)
+            let elInfo = known ?? AX.info(el)
             let role = elInfo.role
             if role == kAXMenuBarRole { continue }
             if role == kAXMenuRole, !(elInfo.frame.map { screens.isVisible($0) } ?? false) { continue }
-            let kids = AX.children(el)
-            if let kids = kids, role == kAXGroupRole || role == kAXMenuRole {
+            guard let kids = elInfo.children, !kids.isEmpty else { continue }
+            if role == kAXGroupRole || role == kAXMenuRole {
+                var kidInfos: [(element: AXUIElement, info: AXInfo?)] = []
+                kidInfos.reserveCapacity(kids.count)
                 var buttons = 0
                 var matches = 0
                 for ch in kids {
+                    if shouldStop() { return (nil, nil, true, processed) }
                     let ci = AX.info(ch)
+                    kidInfos.append((ch, ci))
                     guard KeyTipEngine.isItemRole(ci.role), let f = ci.frame, screens.isVisible(f) else { continue }
                     buttons += 1
                     if KeyMaps.anyLabelMatches(ctx.map, label: ci.label) { matches += 1 }
                 }
                 if buttons >= ctx.minButtons && matches >= 1 {
                     // An open dropdown menu always wins; a matching ribbon/gallery group is only a fallback.
-                    if role == kAXMenuRole { return el }
+                    if role == kAXMenuRole { return (el, role, false, processed) }
                     if groupFallback == nil { groupFallback = el }
                 }
+                if processed < bfsCap - kids.count { queue.append(contentsOf: kidInfos) }
+            } else if processed < bfsCap - kids.count {
+                queue.append(contentsOf: kids.map { (element: $0, info: AXInfo?.none) })
             }
-            if let kids = kids, processed < bfsCap - kids.count { queue.append(contentsOf: kids) }
         }
-        return groupFallback
+        return (groupFallback, groupFallback == nil ? nil : kAXGroupRole, false, processed)
     }
 
-    /// DFS (depth <= 4) collecting visible, labelled AXMenuButtons, then assigns letters by best match.
-    /// Unlike the Lua original this doesn't depend on button order: "Thick Bottom Border" can never
-    /// take "B" (Bottom Border), and "Unmerge Cells" can never take "M" (Merge Cells).
-    private func collectItems(container: AXUIElement, ctx: KeyContext, screens: ScreenMap) -> (items: [Character: Item], labels: [String]) {
+    /// DFS (depth <= 4) collecting visible, labelled AXMenuButtons / AXMenuItems. One batched AX call
+    /// per element (children included). Also returns the container's own role, so callers need no extra call.
+    private func gatherButtons(container: AXUIElement, screens: ScreenMap) -> (buttons: [(label: String, item: Item)], rootRole: String?) {
         var buttons: [(label: String, item: Item)] = []
+        var rootRole: String?
         func visit(_ el: AXUIElement, _ depth: Int) {
             if depth > depthCap || buttons.count > 64 { return }
             let info = AX.info(el)
+            if depth == 0 { rootRole = info.role }
             if KeyTipEngine.isItemRole(info.role) {
                 let lbl = info.label
                 if !lbl.isEmpty, let f = info.frame, screens.isVisible(f) {
                     buttons.append((lbl, Item(element: el, frame: f)))
                 }
             }
-            if let kids = AX.children(el) { for k in kids { visit(k, depth + 1) } }
+            if let kids = info.children { for k in kids { visit(k, depth + 1) } }
         }
         visit(container, 0)
+        return (buttons, rootRole)
+    }
 
+    /// Assigns letters by best match (pure, no AX calls).
+    /// Unlike the Lua original this doesn't depend on button order: "Thick Bottom Border" can never
+    /// take "B" (Bottom Border), and "Unmerge Cells" can never take "M" (Merge Cells).
+    private static func assign(_ buttons: [(label: String, item: Item)], ctx: KeyContext) -> [Character: Item] {
         // Score every (button, letter) pair and assign greedily from the best score down.
         var pairs: [(score: Int, button: Int, letter: Character)] = []
         for (bi, b) in buttons.enumerated() {
@@ -582,6 +646,6 @@ final class KeyTipEngine {
             found[p.letter] = buttons[p.button].item
             usedButtons.insert(p.button)
         }
-        return (found, buttons.map { $0.label })
+        return found
     }
 }

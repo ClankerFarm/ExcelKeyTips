@@ -6,6 +6,10 @@ struct AXInfo {
     let role: String?
     let label: String
     let frame: CGRect?
+    /// Fetched in the same round trip, so traversals need no separate children call.
+    let children: [AXUIElement]?
+
+    static let empty = AXInfo(role: nil, label: "", frame: nil, children: nil)
 }
 
 /// Thin helpers over the C Accessibility API. All calls return nil on any failure.
@@ -45,14 +49,19 @@ enum AX {
         return ""
     }
 
-    /// One IPC round trip for role, label sources and frame. Falls back to single getters if the batch call fails.
+    /// One IPC round trip for role, label sources, frame and children.
+    /// Per-attribute failures come back inside the array, so a failed call means the element itself is
+    /// gone or Excel did not answer: retrying attribute by attribute would only repeat the failure (or
+    /// the timeout) up to eight times. Other errors still fall back to single getters.
     static func info(_ el: AXUIElement) -> AXInfo {
         let attrs: [String] = [kAXRoleAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
-                               kAXHelpAttribute, kAXValueAttribute, kAXPositionAttribute, kAXSizeAttribute]
+                               kAXHelpAttribute, kAXValueAttribute, kAXPositionAttribute, kAXSizeAttribute,
+                               kAXChildrenAttribute]
         var values: CFArray?
         let err = AXUIElementCopyMultipleAttributeValues(el, attrs as CFArray, AXCopyMultipleAttributeOptions(rawValue: 0), &values)
+        if err == .invalidUIElement || err == .cannotComplete { return .empty }
         guard err == .success, let arr = values as [AnyObject]?, arr.count == attrs.count else {
-            return AXInfo(role: AX.role(el), label: AX.label(el), frame: AX.frame(el))
+            return AXInfo(role: AX.role(el), label: AX.label(el), frame: AX.frame(el), children: AX.children(el))
         }
         func entry(_ i: Int) -> CFTypeRef? {
             let v = arr[i]
@@ -74,14 +83,22 @@ enum AX {
                 rect = CGRect(origin: pt, size: sz)
             }
         }
-        return AXInfo(role: roleStr, label: text, frame: rect)
+        return AXInfo(role: roleStr, label: text, frame: rect, children: entry(7) as? [AXUIElement])
     }
 
     static func press(_ el: AXUIElement) {
         _ = AXUIElementPerformAction(el, kAXPressAction as CFString)
     }
 
+    /// A timeout set on the application element applies to that element only; menus, items and groups
+    /// reached through it would still wait the system default (about 6 s) if Excel stops answering.
+    /// Setting it on the system-wide element makes 1 s the default for every element in this process.
+    private static let globalTimeout: Void = {
+        AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 1.0)
+    }()
+
     static func appElement(pid: pid_t) -> AXUIElement {
+        _ = globalTimeout
         let el = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(el, 1.0)
         return el
