@@ -79,7 +79,3 @@ Copyright © 2026 ClankerFarm. ExcelKeyTips is licensed under [PolyForm Strict 1
 - use it for commercial purposes
 
 [LICENSE.md](LICENSE.md) is the binding text; where this summary and the license differ, the license applies. For any other use, ask ClankerFarm for permission.
-
-## Credits
-
-Based on the original Hammerspoon script [jacber01/Excel-mac-keytips](https://github.com/jacber01/Excel-mac-keytips).

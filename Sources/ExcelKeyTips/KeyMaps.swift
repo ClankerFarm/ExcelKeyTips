@@ -21,7 +21,7 @@ struct TriggerRequest {
     let parent: Character
 }
 
-/// Letter maps from the original Hammerspoon script: https://github.com/jacber01/Excel-mac-keytips
+/// KeyTip letter maps for each supported dropdown.
 enum KeyMaps {
     static let bordersStandard: LetterMap = [
         ("B", ["Bottom Border"]), ("T", ["Top Border"]), ("L", ["Left Border"]), ("R", ["Right Border"]),
