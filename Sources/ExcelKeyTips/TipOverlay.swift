@@ -51,6 +51,8 @@ private final class TipPanel: NSPanel {
         isOpaque = false
         backgroundColor = .clear
         hasShadow = false
+        // No fade or zoom from the window server: tips appear and vanish in the same frame.
+        animationBehavior = .none
         ignoresMouseEvents = true
         isReleasedWhenClosed = false
         hidesOnDeactivate = false
@@ -85,15 +87,29 @@ final class TipOverlay {
         }
         var union = rects[0].rect
         for r in rects.dropFirst() { union = union.union(r.rect) }
-        panel.setFrame(union, display: false)
-        panel.tipsView.frame = NSRect(origin: .zero, size: union.size)
-        panel.tipsView.pills = rects.map { (letter: $0.letter, rect: $0.rect.offsetBy(dx: -union.minX, dy: -union.minY)) }
-        panel.tipsView.needsDisplay = true
-        panel.displayIfNeeded()   // draw first so a stale frame never flashes
-        panel.orderFrontRegardless()
+        TipOverlay.withoutAnimation {
+            panel.setFrame(union, display: false, animate: false)
+            panel.tipsView.frame = NSRect(origin: .zero, size: union.size)
+            panel.tipsView.pills = rects.map { (letter: $0.letter, rect: $0.rect.offsetBy(dx: -union.minX, dy: -union.minY)) }
+            panel.displayIfNeeded()   // draw first so a stale frame never flashes
+            panel.orderFrontRegardless()
+        }
     }
 
     func hideAll() {
-        if panel.isVisible { panel.orderOut(nil) }
+        guard panel.isVisible else { return }
+        TipOverlay.withoutAnimation { panel.orderOut(nil) }
+    }
+
+    /// Zero-duration AppKit animation context and no implicit Core Animation actions.
+    private static func withoutAnimation(_ body: () -> Void) {
+        NSAnimationContext.beginGrouping()
+        NSAnimationContext.current.duration = 0
+        NSAnimationContext.current.allowsImplicitAnimation = false
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        body()
+        CATransaction.commit()
+        NSAnimationContext.endGrouping()
     }
 }
