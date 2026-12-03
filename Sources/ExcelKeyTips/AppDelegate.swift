@@ -23,6 +23,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let updateAvailableItem = NSMenuItem(title: "Update Available \u{2014} Install", action: #selector(installAvailableUpdate), keyEquivalent: "")
     private let tokenItem = NSMenuItem(title: "GitHub Token\u{2026}", action: #selector(editGitHubToken), keyEquivalent: "")
     private let checkUpdatesItem = NSMenuItem(title: "Check for Updates\u{2026}", action: #selector(checkForUpdates), keyEquivalent: "")
+    private let betaItem = NSMenuItem(title: "Receive Beta Updates", action: #selector(toggleBetaUpdates), keyEquivalent: "")
     private var trustTimer: Timer?
     private var setupController: SetupWindowController?
 
@@ -59,7 +60,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.delegate = self
         for item in [enabledItem, standardItem, americanItem, loginItem, accessItem,
                      recordDiagnosticsItem, revealDiagnosticsItem, autoDiagItem,
-                     updateAvailableItem, checkUpdatesItem, tokenItem] { item.target = self }
+                     updateAvailableItem, checkUpdatesItem, betaItem, tokenItem] { item.target = self }
         updateAvailableItem.isHidden = true
 
         tapStatusItem.isEnabled = false
@@ -92,6 +93,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(setup)
         // GitHub Token… is only for a private repo; the repo is public, so it is left out of the menu.
         menu.addItem(checkUpdatesItem)
+        menu.addItem(betaItem)
         let about = NSMenuItem(title: "About ExcelKeyTips", action: #selector(showAbout), keyEquivalent: "")
         about.target = self
         menu.addItem(about)
@@ -130,6 +132,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         autoDiagItem.state = Diagnostics.shared.autoEnabled ? .on : .off
         checkUpdatesItem.title = "Check for Updates\u{2026}"
         checkUpdatesItem.action = #selector(checkForUpdates)
+        betaItem.state = updater.betaEnabled ? .on : .off
         if let latest = updater.latestVersionString {
             updateAvailableItem.title = "Update Available \u{2014} Install \(latest)"
         }
@@ -286,6 +289,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func installAvailableUpdate() { confirmAndInstall() }
+
+    @objc private func toggleBetaUpdates() {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        if updater.betaEnabled {
+            alert.messageText = "Stop receiving beta updates?"
+            alert.informativeText = "You keep the version you have now. The next update you are offered will be a regular release newer than it."
+            alert.addButton(withTitle: "Stop Beta Updates")
+        } else {
+            alert.messageText = "Receive beta updates?"
+            alert.informativeText = "Beta versions are pre-releases for testing. They arrive through Check for Updates like regular updates, but they may have bugs. You can turn this off at any time."
+            alert.addButton(withTitle: "Receive Beta Updates")
+        }
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        updater.betaEnabled.toggle()
+        refreshMenu()
+        checkForUpdates()
+    }
 
     @objc private func checkForUpdates() {
         updater.check { [weak self] available, error in
