@@ -15,7 +15,7 @@ Excel for Mac can show KeyTips on the ribbon (Option → H → …), but once a 
    If macOS says the app "is damaged", that is the quarantine flag on a download that isn't notarized. Clear it once in Terminal with `xattr -dr com.apple.quarantine /Applications/ExcelKeyTips.app`.
 3. Allow **Accessibility** when the setup window asks (System Settings ▸ Privacy & Security ▸ Accessibility). The app needs it to see Excel's menus and to press items.
 
-The app lives in the menu bar (a keyboard icon) and does nothing until Excel is the frontmost app.
+The app lives in the menu bar (a keyboard icon) and does nothing until Excel is the frontmost app. Its menu is kept short: **Enabled**, **Settings…** (⌘,), **About** and **Quit**. Everything else is in Settings.
 
 ## Requirements
 
@@ -59,21 +59,21 @@ The keys follow Excel for Windows: where Windows uses Alt, press Option. Letters
 
 **Narrow windows.** When the Excel window is too narrow, the ribbon folds groups such as Font into a single button, and the dropdown opens inside a small popover. After you pick an item, ExcelKeyTips closes that popover too. This works whether you pick with a letter or with the arrow keys and Return, as long as the dropdown was opened with KeyTips.
 
-The Borders letters come in two layouts: **Standard** (the default) and **Windows** (the letters Excel for Windows uses). Switch under menu bar icon ▸ Borders Layout. The full letter list is under **Setup & Shortcuts…**.
+The Borders letters come in two layouts: **Standard** (the default) and **Windows** (the letters Excel for Windows uses). Switch under **Settings ▸ KeyTips ▸ Borders layout**. The full letter list is under **Settings ▸ Setup & Shortcuts…**.
 
 ### fn keys in Excel
 
-Excel shortcuts such as F2 (edit cell) and F4 (repeat, absolute reference) need the standard function keys, but on a Mac the top row usually controls brightness and volume. Turn on menu bar icon ▸ **Swap fn Keys in Excel**, and while Excel is the frontmost app the top row does the opposite of your System Settings choice: press F2 without fn to edit a cell, and fn + F2 for the media key. As soon as you switch to another app, your own setting is back. It is off by default.
+Excel shortcuts such as F2 (edit cell) and F4 (repeat, absolute reference) need the standard function keys, but on a Mac the top row usually controls brightness and volume. Turn on **Settings ▸ Function Keys ▸ Swap fn Keys in Excel**, and while Excel is the frontmost app the top row does the opposite of your System Settings choice: press F2 without fn to edit a cell, and fn + F2 for the media key. As soon as you switch to another app, your own setting is back. It is off by default.
 
 ## Updates
 
-Use menu bar icon ▸ **Check for Updates…**. When a newer release exists, **Update Available — Install** also appears at the top of the menu. The app downloads the official release, verifies its checksum and its signature, installs it and restarts itself. Your Accessibility permission is kept across updates.
+Use **Settings ▸ Updates ▸ Check for Updates…**. When a newer release exists, **Update Available — Install** also appears at the top of the menu. The app downloads the official release, verifies its checksum and its signature, installs it and restarts itself. Your Accessibility permission is kept across updates.
 
 ### Beta updates
 
-Want new features before everyone else? Turn on menu bar icon ▸ **Receive Beta Updates**. From then on, Check for Updates also offers beta versions, and they install the same way as regular updates. Turn it off again to go back to regular releases only; you keep the version you have until a newer regular release comes out.
+Want new features before everyone else? Turn on **Settings ▸ Updates ▸ Receive Beta Updates**. From then on, Check for Updates also offers beta versions, and they install the same way as regular updates. Turn it off again to go back to regular releases only; you keep the version you have until a newer regular release comes out.
 
-While beta updates are on, menu bar icon ▸ **Install Version** lists every signed release, betas included, with a tick next to the one you are running. Pick any of them to install it. Versions from before updates were signed are not listed.
+While beta updates are on, the menu bar menu shows **Install Version**, which lists every signed release, betas included, with a tick next to the one you are running. Pick any of them to install it. Versions from before updates were signed are not listed.
 
 The app installs only releases signed with the project's key. If a release is missing its signature or the signature does not match, the app says so and installs nothing.
 
