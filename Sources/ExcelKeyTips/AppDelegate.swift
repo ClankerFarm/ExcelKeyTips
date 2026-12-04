@@ -3,15 +3,14 @@ import ApplicationServices
 import ServiceManagement
 
 /// Menu-bar UI and app wiring.
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, SettingsHost {
     private let engine = KeyTipEngine()
     private lazy var monitor = ExcelMonitor(engine: engine)
+    private let fnSwitcher = FnKeySwitcher()
+    private var termSource: DispatchSourceSignal?
     private var statusItem: NSStatusItem!
 
     private let enabledItem = NSMenuItem(title: "Enabled", action: #selector(toggleEnabled), keyEquivalent: "")
-    private let standardItem = NSMenuItem(title: "Standard", action: #selector(selectStandard), keyEquivalent: "")
-    private let americanItem = NSMenuItem(title: "Windows", action: #selector(selectAmerican), keyEquivalent: "")
-    private let loginItem = NSMenuItem(title: "Launch at Login", action: #selector(toggleLogin), keyEquivalent: "")
     private let accessItem = NSMenuItem(title: "", action: #selector(grantAccessibility), keyEquivalent: "")
     private let tapStatusItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let recordDiagnosticsItem = NSMenuItem(title: "", action: #selector(toggleDiagnosticsRecording), keyEquivalent: "")
@@ -22,12 +21,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let updater = Updater()
     private let updateAvailableItem = NSMenuItem(title: "Update Available \u{2014} Install", action: #selector(installAvailableUpdate), keyEquivalent: "")
     private let tokenItem = NSMenuItem(title: "GitHub Token\u{2026}", action: #selector(editGitHubToken), keyEquivalent: "")
-    private let checkUpdatesItem = NSMenuItem(title: "Check for Updates\u{2026}", action: #selector(checkForUpdates), keyEquivalent: "")
-    private let betaItem = NSMenuItem(title: "Receive Beta Updates", action: #selector(toggleBetaUpdates), keyEquivalent: "")
     private let versionsItem = NSMenuItem(title: "Install Version", action: nil, keyEquivalent: "")
     private let versionsMenu = NSMenu(title: "Install Version")
     private var trustTimer: Timer?
     private var setupController: SetupWindowController?
+    private var settingsController: SettingsWindowController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         UserDefaults.standard.register(defaults: ["enabled": true, "bordersLayout": BordersLayout.standard.rawValue, "autoDiag": false])
@@ -35,8 +33,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         engine.layout = BordersLayout(rawValue: defaults.string(forKey: "bordersLayout") ?? "") ?? .standard
 
         updater.onChange = { [weak self] in self?.refreshMenu() }
+        fnSwitcher.start()
+        restoreFnKeysOnSIGTERM()
         Diagnostics.shared.headerProvider = { [weak self] in self?.diagnosticsHeader() ?? [] }
         buildStatusItem()
+        buildMainMenu()
         monitor.start()
         monitor.setEnabled(defaults.bool(forKey: "enabled"))
         refreshMenu()
@@ -58,11 +59,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.button?.image = image
         if image == nil { statusItem.button?.title = "KT" }
 
+        // Kept short on purpose: everything else is in Settings (⌘,).
         let menu = NSMenu()
         menu.delegate = self
-        for item in [enabledItem, standardItem, americanItem, loginItem, accessItem,
-                     recordDiagnosticsItem, revealDiagnosticsItem, autoDiagItem,
-                     updateAvailableItem, checkUpdatesItem, betaItem, tokenItem] { item.target = self }
+        for item in [enabledItem, accessItem, recordDiagnosticsItem, revealDiagnosticsItem, autoDiagItem,
+                     updateAvailableItem, tokenItem] { item.target = self }
         updateAvailableItem.isHidden = true
 
         tapStatusItem.isEnabled = false
@@ -70,18 +71,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(tapStatusItem)
         menu.addItem(tapStatusSeparator)
         menu.addItem(enabledItem)
-
-        let bordersItem = NSMenuItem(title: "Borders Layout", action: nil, keyEquivalent: "")
-        let sub = NSMenu(title: "Borders Layout")
-        sub.addItem(standardItem)
-        sub.addItem(americanItem)
-        bordersItem.submenu = sub
-        menu.addItem(bordersItem)
-
-        menu.addItem(loginItem)
-        menu.addItem(.separator())
+        // Shown only while the permission is missing: without it nothing works.
         menu.addItem(accessItem)
+        menu.addItem(.separator())
 
+        let settings = NSMenuItem(title: "Settings\u{2026}", action: #selector(showSettings), keyEquivalent: ",")
+        settings.target = self
+        menu.addItem(settings)
+        // Beta testers only (Settings ▸ Receive Beta Updates).
+        versionsItem.submenu = versionsMenu
+        menu.addItem(versionsItem)
+
+        // Hidden backend tool: shown only when Option is held while opening the menu.
         let diagnosticsMenu = NSMenu(title: "Diagnostics")
         diagnosticsMenu.addItem(recordDiagnosticsItem)
         diagnosticsMenu.addItem(revealDiagnosticsItem)
@@ -90,22 +91,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(diagnosticsItem)
         menu.addItem(.separator())
 
-        let setup = NSMenuItem(title: "Setup & Shortcuts\u{2026}", action: #selector(showSetup), keyEquivalent: "")
-        setup.target = self
-        menu.addItem(setup)
         // GitHub Token… is only for a private repo; the repo is public, so it is left out of the menu.
-        menu.addItem(checkUpdatesItem)
-        menu.addItem(betaItem)
-        versionsItem.submenu = versionsMenu
-        menu.addItem(versionsItem)
         let about = NSMenuItem(title: "About ExcelKeyTips", action: #selector(showAbout), keyEquivalent: "")
         about.target = self
         menu.addItem(about)
-        let quit = NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        let quit = NSMenuItem(title: "Quit ExcelKeyTips", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         quit.target = NSApp
         menu.addItem(quit)
 
         statusItem.menu = menu
+    }
+
+    /// A menu bar app has no visible main menu, but its key equivalents still work while one of
+    /// its windows is in front: ⌘, opens Settings, ⌘W closes the window, ⌘Q quits.
+    private func buildMainMenu() {
+        let appMenu = NSMenu()
+        let about = NSMenuItem(title: "About ExcelKeyTips", action: #selector(showAbout), keyEquivalent: "")
+        about.target = self
+        appMenu.addItem(about)
+        let settings = NSMenuItem(title: "Settings\u{2026}", action: #selector(showSettings), keyEquivalent: ",")
+        settings.target = self
+        appMenu.addItem(settings)
+        appMenu.addItem(.separator())
+        appMenu.addItem(NSMenuItem(title: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w"))
+        appMenu.addItem(NSMenuItem(title: "Quit ExcelKeyTips", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        let appItem = NSMenuItem()
+        appItem.submenu = appMenu
+        let main = NSMenu()
+        main.addItem(appItem)
+        NSApp.mainMenu = main
     }
 
     private func refreshMenu() {
@@ -120,29 +134,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             tapStatusItem.title = "Event tap: FAILED — Accessibility not effective"
         }
         enabledItem.state = monitor.enabled ? .on : .off
-        standardItem.state = engine.layout == .standard ? .on : .off
-        americanItem.state = engine.layout == .american ? .on : .off
-        loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
-        if AXIsProcessTrusted() {
-            accessItem.title = "\u{2713} Accessibility granted"
-            accessItem.action = nil
-        } else {
-            accessItem.title = "Grant Accessibility Access\u{2026}"
-            accessItem.action = #selector(grantAccessibility)
-        }
+        accessItem.title = "Grant Accessibility Access\u{2026}"
+        accessItem.isHidden = AXIsProcessTrusted()
         recordDiagnosticsItem.title = Diagnostics.shared.isManualRecording
             ? "Stop Recording & Save"
             : "Record Next Attempt (30 s)"
         autoDiagItem.state = Diagnostics.shared.autoEnabled ? .on : .off
-        checkUpdatesItem.title = "Check for Updates\u{2026}"
-        checkUpdatesItem.action = #selector(checkForUpdates)
-        betaItem.state = updater.betaEnabled ? .on : .off
         versionsItem.isHidden = !updater.betaEnabled
         rebuildVersionsMenu()
         if let latest = updater.latestVersionString {
             updateAvailableItem.title = "Update Available \u{2014} Install \(latest)"
         }
         updateAvailableItem.isHidden = !updater.updateAvailable
+        settingsController?.reload()
     }
 
     func menuWillOpen(_ menu: NSMenu) {
@@ -166,26 +170,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshMenu()
     }
 
-    private func setLayout(_ layout: BordersLayout) {
+    // MARK: Settings (SettingsHost)
+
+    @objc private func showSettings() {
+        if settingsController == nil { settingsController = SettingsWindowController(host: self) }
+        settingsController?.show()
+    }
+
+    var bordersLayout: BordersLayout { engine.layout }
+
+    func setBordersLayout(_ layout: BordersLayout) {
         engine.layout = layout
         UserDefaults.standard.set(layout.rawValue, forKey: "bordersLayout")
         setupController?.reload()
         refreshMenu()
     }
-    @objc private func selectStandard() { setLayout(.standard) }
-    @objc private func selectAmerican() { setLayout(.american) }
 
-    @objc private func toggleLogin() {
+    var swapFnInExcel: Bool { fnSwitcher.enabled }
+
+    func setSwapFnInExcel(_ on: Bool) {
+        fnSwitcher.setEnabled(on)
+        refreshMenu()
+    }
+
+    var launchAtLogin: Bool { SMAppService.mainApp.status == .enabled }
+
+    func setLaunchAtLogin(_ on: Bool) {
         do {
-            if SMAppService.mainApp.status == .enabled {
-                try SMAppService.mainApp.unregister()
-            } else {
-                try SMAppService.mainApp.register()
-            }
+            if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
         } catch {
             NSLog("ExcelKeyTips: launch-at-login change failed: \(error)")
         }
         refreshMenu()
+    }
+
+    var betaUpdates: Bool { updater.betaEnabled }
+
+    func showShortcuts() { showSetup() }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        fnSwitcher.stop()
+    }
+
+    /// The updater and `./build.sh install` stop the app with SIGTERM, which skips
+    /// applicationWillTerminate: put the user's fn key setting back before exiting.
+    private func restoreFnKeysOnSIGTERM() {
+        signal(SIGTERM, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        source.setEventHandler { [weak self] in
+            self?.fnSwitcher.stop()
+            exit(0)
+        }
+        source.resume()
+        termSource = source
     }
 
     @objc private func toggleDiagnosticsRecording() {
@@ -214,6 +251,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             "CGPreflightPostEventAccess: \(CGPreflightPostEventAccess())",
             "enabled: \(monitor.enabled)",
             "layout: \(engine.layout.rawValue)",
+            "swap fn in Excel: \(fnSwitcher.enabled) (swapped now: \(fnSwitcher.isSwapped))",
             "Excel running: \(excel != nil)",
             "Excel frontmost: \(monitor.isExcelFrontmost)",
             "Excel pid: \(excel?.processIdentifier.description ?? "none")",
@@ -240,7 +278,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @objc private func grantAccessibility() {
+    @objc func grantAccessibility() {
         let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
         _ = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
@@ -336,7 +374,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if alert.runModal() == .alertFirstButtonReturn { updater.install(release: release) }
     }
 
-    @objc private func toggleBetaUpdates() {
+    func requestBetaUpdates(_ on: Bool) {
+        guard on != updater.betaEnabled else { return }
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         if updater.betaEnabled {
@@ -355,7 +394,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         checkForUpdates()
     }
 
-    @objc private func checkForUpdates() {
+    @objc func checkForUpdates() {
         updater.check { [weak self] available, error in
             guard let self = self else { return }
             self.refreshMenu()

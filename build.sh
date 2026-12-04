@@ -14,7 +14,7 @@ ARCHS=(${ARCHS:-$(uname -m)})   # this Mac's chip only (about half the time); AR
 for ARCH in "${ARCHS[@]}"; do
   swiftc -Osize -whole-module-optimization \
     -target "$ARCH-apple-macos13.0" \
-    -framework AppKit -framework ApplicationServices -framework ServiceManagement \
+    -framework AppKit -framework ApplicationServices -framework ServiceManagement -framework IOKit \
     -o "build/$APP-$ARCH" "${SRCS[@]}"
 done
 lipo -create "${ARCHS[@]/#/build/$APP-}" -output "$OUT/Contents/MacOS/$APP"

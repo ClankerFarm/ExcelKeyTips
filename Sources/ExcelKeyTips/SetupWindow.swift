@@ -2,7 +2,7 @@ import AppKit
 import ApplicationServices
 
 /// Rounded, appearance-aware container (cards and key caps).
-private final class RoundedView: NSView {
+final class RoundedView: NSView {
     private let fill: NSColor, stroke: NSColor, radius: CGFloat
     init(fill: NSColor, stroke: NSColor, radius: CGFloat) {
         self.fill = fill; self.stroke = stroke; self.radius = radius
