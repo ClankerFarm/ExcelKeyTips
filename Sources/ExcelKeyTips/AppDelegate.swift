@@ -6,11 +6,14 @@ import ServiceManagement
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let engine = KeyTipEngine()
     private lazy var monitor = ExcelMonitor(engine: engine)
+    private let fnSwitcher = FnKeySwitcher()
+    private var termSource: DispatchSourceSignal?
     private var statusItem: NSStatusItem!
 
     private let enabledItem = NSMenuItem(title: "Enabled", action: #selector(toggleEnabled), keyEquivalent: "")
     private let standardItem = NSMenuItem(title: "Standard", action: #selector(selectStandard), keyEquivalent: "")
     private let americanItem = NSMenuItem(title: "Windows", action: #selector(selectAmerican), keyEquivalent: "")
+    private let fnSwapItem = NSMenuItem(title: "Swap fn Keys in Excel", action: #selector(toggleFnSwap), keyEquivalent: "")
     private let loginItem = NSMenuItem(title: "Launch at Login", action: #selector(toggleLogin), keyEquivalent: "")
     private let accessItem = NSMenuItem(title: "", action: #selector(grantAccessibility), keyEquivalent: "")
     private let tapStatusItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
@@ -35,6 +38,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         engine.layout = BordersLayout(rawValue: defaults.string(forKey: "bordersLayout") ?? "") ?? .standard
 
         updater.onChange = { [weak self] in self?.refreshMenu() }
+        fnSwitcher.start()
+        restoreFnKeysOnSIGTERM()
         Diagnostics.shared.headerProvider = { [weak self] in self?.diagnosticsHeader() ?? [] }
         buildStatusItem()
         monitor.start()
@@ -60,7 +65,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let menu = NSMenu()
         menu.delegate = self
-        for item in [enabledItem, standardItem, americanItem, loginItem, accessItem,
+        for item in [enabledItem, standardItem, americanItem, fnSwapItem, loginItem, accessItem,
                      recordDiagnosticsItem, revealDiagnosticsItem, autoDiagItem,
                      updateAvailableItem, checkUpdatesItem, betaItem, tokenItem] { item.target = self }
         updateAvailableItem.isHidden = true
@@ -78,6 +83,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         bordersItem.submenu = sub
         menu.addItem(bordersItem)
 
+        fnSwapItem.toolTip = "While Excel is the frontmost app, F1\u{2013}F12 do the opposite of your System Settings choice "
+            + "(standard function keys instead of brightness, volume and so on, or the other way round). "
+            + "Other apps keep your setting."
+        menu.addItem(fnSwapItem)
         menu.addItem(loginItem)
         menu.addItem(.separator())
         menu.addItem(accessItem)
@@ -122,6 +131,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         enabledItem.state = monitor.enabled ? .on : .off
         standardItem.state = engine.layout == .standard ? .on : .off
         americanItem.state = engine.layout == .american ? .on : .off
+        fnSwapItem.state = fnSwitcher.enabled ? .on : .off
         loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
         if AXIsProcessTrusted() {
             accessItem.title = "\u{2713} Accessibility granted"
@@ -175,6 +185,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func selectStandard() { setLayout(.standard) }
     @objc private func selectAmerican() { setLayout(.american) }
 
+    @objc private func toggleFnSwap() {
+        fnSwitcher.setEnabled(!fnSwitcher.enabled)
+        refreshMenu()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        fnSwitcher.stop()
+    }
+
+    /// The updater and `./build.sh install` stop the app with SIGTERM, which skips
+    /// applicationWillTerminate: put the user's fn key setting back before exiting.
+    private func restoreFnKeysOnSIGTERM() {
+        signal(SIGTERM, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        source.setEventHandler { [weak self] in
+            self?.fnSwitcher.stop()
+            exit(0)
+        }
+        source.resume()
+        termSource = source
+    }
+
     @objc private func toggleLogin() {
         do {
             if SMAppService.mainApp.status == .enabled {
@@ -214,6 +246,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             "CGPreflightPostEventAccess: \(CGPreflightPostEventAccess())",
             "enabled: \(monitor.enabled)",
             "layout: \(engine.layout.rawValue)",
+            "swap fn in Excel: \(fnSwitcher.enabled) (swapped now: \(fnSwitcher.isSwapped))",
             "Excel running: \(excel != nil)",
             "Excel frontmost: \(monitor.isExcelFrontmost)",
             "Excel pid: \(excel?.processIdentifier.description ?? "none")",

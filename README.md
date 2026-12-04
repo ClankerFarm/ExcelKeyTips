@@ -61,6 +61,10 @@ The keys follow Excel for Windows: where Windows uses Alt, press Option. Letters
 
 The Borders letters come in two layouts: **Standard** (the default) and **Windows** (the letters Excel for Windows uses). Switch under menu bar icon ▸ Borders Layout. The full letter list is under **Setup & Shortcuts…**.
 
+### fn keys in Excel
+
+Excel shortcuts such as F2 (edit cell) and F4 (repeat, absolute reference) need the standard function keys, but on a Mac the top row usually controls brightness and volume. Turn on menu bar icon ▸ **Swap fn Keys in Excel**, and while Excel is the frontmost app the top row does the opposite of your System Settings choice: press F2 without fn to edit a cell, and fn + F2 for the media key. As soon as you switch to another app, your own setting is back. It is off by default.
+
 ## Updates
 
 Use menu bar icon ▸ **Check for Updates…**. When a newer release exists, **Update Available — Install** also appears at the top of the menu. The app downloads the official release, verifies its checksum and its signature, installs it and restarts itself. Your Accessibility permission is kept across updates.
@@ -76,7 +80,7 @@ The app installs only releases signed with the project's key. If a release is mi
 ## Privacy
 
 - No telemetry, no accounts. The only network traffic is the update check against this repository's GitHub Releases, which runs only when you open the menu (at most once a minute) or click Check for Updates.
-- When Excel isn't the frontmost app, the app does nothing: no keyboard hook, no timers. Inside Excel, keystrokes pass straight through until you start a KeyTip sequence.
+- When Excel isn't the frontmost app, the app does nothing: no keyboard hook, no timers. (With Swap fn Keys in Excel on, it only listens for which app comes to the front.) Inside Excel, keystrokes pass straight through until you start a KeyTip sequence.
 
 ## Feedback and security
 
