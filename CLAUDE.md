@@ -24,4 +24,4 @@
   `.signing/` and `diagnostics/` stay local.
 
 Follow the ClankerFarm standard:
-https://github.com/ClankerFarm/clanker-farm-standard/blob/main/plugins/clanker-workflow/arbeidsvaner.md
+https://github.com/ClankerFarm/clanker-farm-standard/blob/main/plugins/clanker-workflow/working-habits.md
