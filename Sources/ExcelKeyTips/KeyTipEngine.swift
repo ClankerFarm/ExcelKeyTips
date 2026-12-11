@@ -9,30 +9,42 @@ private enum Key {
     static let nav: Set<Int> = [ret, enter, tab, left, right, down, up, delete, forwardDelete]
 }
 
-/// Lets the main thread stop a background BFS between two AX calls. DispatchWorkItem.cancel() cannot
-/// stop a block that is already running, so the BFS polls this instead.
+/// Lets the main thread stop a background sweep between two AX calls. DispatchWorkItem.cancel()
+/// cannot stop a block that is already running, so the sweep polls this instead.
 private final class ScanGate {
     private let lock = NSLock()
     private var liveGen = 0
-    private var fastPathGen: Int?
+    private var pushGen: Int?
 
     func setGeneration(_ g: Int) { lock.lock(); liveGen = g; lock.unlock() }
-    /// A menu-opened fast path owns this generation: any BFS for it steps aside.
-    func fastPathStarted(_ g: Int) { lock.lock(); fastPathGen = g; lock.unlock() }
-    /// Fast path found nothing usable: later BFS retries may run again.
-    func fastPathFinished(_ g: Int) { lock.lock(); if fastPathGen == g { fastPathGen = nil }; lock.unlock() }
-    func bfsShouldStop(_ g: Int) -> Bool {
+    /// A menu-opened notification owns this generation: any staged probe for it steps aside.
+    func pushStarted(_ g: Int) { lock.lock(); pushGen = g; lock.unlock() }
+    func pushFinished(_ g: Int) { lock.lock(); if pushGen == g { pushGen = nil }; lock.unlock() }
+    func shouldStop(_ g: Int) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        return liveGen != g || fastPathGen == g
+        return liveGen != g || pushGen == g
     }
 }
 
-/// The KeyTips state machine (port of the Lua logic). Main-thread only.
+/// The KeyTips state machine. Main-thread only.
+///
+/// What changed from 1.0.14 (the behaviour the user sees is meant to be the same, only faster and
+/// more robust):
+/// - Finding the dropdown uses staged probes, cheapest first (see `MenuLocator`): the
+///   menu-opened push, then the focus chain, then Excel's top level, and only late, once, a pruned
+///   sweep. 1.0.14 swept the whole tree (up to 800 nodes) once per candidate context per retry.
+/// - One read of the menu is classified against every candidate at once (`MenuClassifier`). If
+///   the key sequence named no context that fits, a real dropdown menu can still get tips when its
+///   own labels prove which one it is.
+/// - The tips are taken down by push (the container's \"destroyed\" notification, menu closed,
+///   focused window changed); the poll is only a slow safety net.
+/// - The sequence rules live in `SequenceTracker` (tested), the pill layout in `TipPlacement`.
 final class KeyTipEngine {
     private struct Item {
         let element: AXUIElement
         let frame: CGRect
-        var label: String = ""
+        let label: String
+        let enabled: Bool
     }
 
     /// A folded ribbon group (e.g. Font in a half-width window) shows as a popover, and Excel leaves it
@@ -45,45 +57,51 @@ final class KeyTipEngine {
         let window: AXUIElement?
     }
 
+    /// Result of one locate attempt, built off the main thread.
+    private struct Located {
+        let container: AXUIElement
+        let isMenu: Bool
+        let contextName: String
+        let byContent: Bool
+        let items: [Character: Item]
+    }
+
     // Configuration
     var enabled = true
     var layout: BordersLayout = .standard
     /// Set by ExcelMonitor while Excel is frontmost.
     var excelPID: pid_t?
 
-    // Timing constants
-    private let seqTimeout: TimeInterval = 1.5
-    private let chainTimeout: TimeInterval = 3.0
-    private let scanWindowDuration: TimeInterval = 3.0   // silence timeout; a broken sequence ends it sooner
-    private let activationDelays: [TimeInterval] = [0.03, 0.12, 0.3, 0.6, 1.0, 1.5]
+    // Timing
+    private let scanWindowDuration: TimeInterval = 3.0
+    /// Locate attempts after a trigger. Cheap rungs (1-2) every time; the sweep (rung 3) only where
+    /// `sweep` is true. The menu-opened push usually wins before the second attempt.
+    private let attempts: [(delay: TimeInterval, sweep: Bool)] = [
+        (0.03, false), (0.10, false), (0.22, false), (0.40, true), (0.70, false), (1.0, true), (1.5, false),
+    ]
     private let maxTipLifetime: TimeInterval = 15.0
     private let popoverWatchLifetime: TimeInterval = 30.0
     private let goneGrace: TimeInterval = 0.6
-    private let bfsCap = 800
-    private let depthCap = 4
+    /// Safety-net polls; the push notifications normally clear the tips first.
+    private let menuPoll: TimeInterval = 1.0
+    private let groupPoll: TimeInterval = 0.4
+    private let pushWindow: TimeInterval = 1.5
+    private let typeAheadWindow: TimeInterval = 1.6
 
     // State
+    private var tracker = SequenceTracker()
     private(set) var scanWindowActive = false
     private var triggerMatchedThisWindow = false
     private var tipsActive = false
     private var items: [Character: Item] = [:]
     private var activeContainer: AXUIElement?
-    private var keySeqBuffer = ""
-    private var lastKeyTs: TimeInterval = 0
-    private var lastParentKey: Character?
-    private var lastParentTs: TimeInterval = 0
-    private var lastAltDownTs: TimeInterval = 0
-    private var altIsDown = false
+    private var activeContextName: String?
+    private var containerIsMenu = false
     private var pendingNames: [String] = []
     private var pendingTs: TimeInterval = 0
-    private var containerIsMenu = false
     private var lastEngaged = false
-    private var disableWParent = false
     private var containerGoneSince: TimeInterval?
-    private var keysSinceOptionDown = 0
     private var tipsShownTs: TimeInterval = 0
-    /// Context of the tips on screen, so a letter that opens a submenu can carry on into it.
-    private var activeContextName: String?
     private var popoverWatch: PopoverWatch?
     private var popoverSerial = 0
     private var popoverExpiry: DispatchWorkItem?
@@ -91,21 +109,19 @@ final class KeyTipEngine {
     /// Our own fallback click must not count as the user clicking away.
     private var ignoreMouseUntil: TimeInterval = 0
     /// Type-ahead: the tip letter typed after a trigger but before the dropdown was found
-    /// (Option-H-B-B in one go). Pressed the moment the scan finds it, without drawing the tips.
+    /// (Option-H-B-B in one go). Pressed the moment the dropdown is found, without drawing the tips.
     private var typeAheadLetter: Character?
     /// The swallowed key events, replayed to Excel if no dropdown turns up in time.
     private var typeAheadEvents: [CGEvent] = []
     private var typeAheadGiveUp: DispatchWorkItem?
-    private let typeAheadWindow: TimeInterval = 1.6
 
-    // Async scan bookkeeping (all mutated on main only).
+    // Async bookkeeping (all mutated on main only).
     private let scanQueue = DispatchQueue(label: "excelkeytips.ax-scan", qos: .userInteractive)
     private var generation = 0 { didSet { scanGate.setGeneration(generation) } }
     private let scanGate = ScanGate()
     private var scanInFlightGen: Int?
     private var tipsSerial = 0
     private var checkInFlight = false
-
     private var scanWorkItem: DispatchWorkItem?
     private var pendingActivations: [DispatchWorkItem] = []
     private var checkTimer: Timer?
@@ -118,9 +134,11 @@ final class KeyTipEngine {
     /// True while a scan window or tips are active; the event tap does nothing otherwise.
     /// A popover watch keeps the tap listening, so Return in a dropdown can be seen after the tips are gone.
     var isEngaged: Bool { scanWindowActive || tipsActive || popoverWatch != nil }
-    var optionIsDown: Bool { altIsDown }
+    var optionIsDown: Bool { tracker.altDown }
     /// Called on main whenever `isEngaged` flips.
     var onEngagedChanged: ((Bool) -> Void)?
+    /// Asks the AX watcher to report when this container is destroyed (nil = stop).
+    var onWatchContainer: ((AXUIElement?) -> Void)?
 
     private func updateEngaged() {
         let e = isEngaged
@@ -128,6 +146,9 @@ final class KeyTipEngine {
         lastEngaged = e
         onEngagedChanged?(e)
     }
+
+    private func contexts() -> [KeyContext] { KeyMaps.contexts(layout: layout) }
+    private func context(named n: String) -> KeyContext? { contexts().first { $0.name == n } }
 
     // MARK: Event entry points (called from the event tap; must be fast)
 
@@ -137,14 +158,13 @@ final class KeyTipEngine {
         let ts = now
         if keyCode == Key.esc { cancelScanWindow(); return false }
         if popoverWatch != nil && (keyCode == Key.ret || keyCode == Key.enter) { returnPressedTs = ts }
-        altIsDown = optionDown
-        if optionDown { lastAltDownTs = ts }
+        tracker.noteOption(optionDown, at: ts)
+        let cmdOrCtrl = flags.contains(.maskCommand) || flags.contains(.maskControl)
 
-        // Type-ahead: a trigger matched and the dropdown is still being found. Keep the scan going,
-        // swallow the key and press the matching item as soon as the scan lands.
+        // Type-ahead: a trigger matched and the dropdown is still being found. Keep looking,
+        // swallow the key and press the matching item as soon as the dropdown is found.
         if !tipsActive, scanWindowActive, triggerMatchedThisWindow, !pendingNames.isEmpty,
-           ts - pendingTs < typeAheadWindow, !Key.nav.contains(keyCode),
-           !flags.contains(.maskCommand), !flags.contains(.maskControl),
+           ts - pendingTs < typeAheadWindow, !Key.nav.contains(keyCode), !cmdOrCtrl,
            let c = char, c.count == 1, let up = c.uppercased().first, up.isLetter || up.isNumber {
             if typeAheadLetter == nil { typeAheadLetter = up }
             if let copy = event?.copy() { typeAheadEvents.append(copy) }
@@ -152,14 +172,14 @@ final class KeyTipEngine {
             armTypeAheadGiveUp()
             return true
         }
-        // Any new key invalidates in-flight scans and pending activation retries.
+        // Any new key invalidates in-flight locates and pending attempts.
         cancelPendingActivations()
-        if tipsActive && (flags.contains(.maskCommand) || flags.contains(.maskControl)) {
+        // Command/Control ends Excel's KeyTip mode, so it ends ours too.
+        if cmdOrCtrl && (tipsActive || scanWindowActive) {
             cancelScanWindow()
             return false
         }
 
-        // Single lowercase character typed (nil for multi-char/empty).
         var single: Character?
         if let c = char, c.count == 1 { single = c.first }
 
@@ -169,87 +189,48 @@ final class KeyTipEngine {
                 activate(letter: up, item: item, container: activeContainer, contextName: activeContextName)
                 return true
             }
-            // Any other key: drop tips, keep listening so nested keytips still work.
-            // Nested navigation: treat this key as the first after Option.
+            // Any other key: drop tips, keep listening so nested KeyTips still work, and treat
+            // this key as the first after Option.
             clearTips()
             startScanWindow()
-            keysSinceOptionDown = 0
+            tracker.restartAsFirstKey()
         }
 
-        let isFirstKey = keysSinceOptionDown == 0
-        if single != nil { keysSinceOptionDown += 1 }
-
-        if scanWindowActive, let ch = single {
-            if isFirstKey && KeyMaps.parentKeys.contains(ch) && !(disableWParent && ch == "w") {
-                lastParentKey = ch
-                lastParentTs = ts
-                disableWParent = (ch == "a")
-                Diagnostics.shared.log("parent key set=\(ch)")
-            } else if KeyMaps.parentKeys.contains(ch) && !isFirstKey {
-                Diagnostics.shared.log("parent key ignored=\(ch) not first after Option keysSinceOptionDown=\(keysSinceOptionDown)")
-            } else if KeyMaps.parentKeys.contains(ch) && disableWParent && ch == "w" {
-                Diagnostics.shared.log("parent key ignored=w disableWParent=true keysSinceOptionDown=\(keysSinceOptionDown)")
-            }
-            if ts - lastKeyTs > seqTimeout { keySeqBuffer = "" }
-            keySeqBuffer.append(ch)
-            if keySeqBuffer.count > 2 { keySeqBuffer.removeFirst(keySeqBuffer.count - 2) }
-            lastKeyTs = ts
-            Diagnostics.shared.log("keySeqBuffer=\(keySeqBuffer)")
-
-            // The tab key itself (Option H, Option M) never fires a dropdown, even though H H (Fill Color)
-            // and M M (Define Name) use the same letter as a trigger.
-            let isTabKey = isFirstKey && KeyMaps.parentKeys.contains(ch)
-            if !isTabKey, let candidates = KeyMaps.triggers[keySeqBuffer] ?? KeyMaps.triggers[String(keySeqBuffer.suffix(1))] {
-                var valid: [TriggerRequest] = []
-                for candidate in candidates {
-                    let result = chainValidity(candidate, ts)
-                    Diagnostics.shared.log("trigger candidate=\(candidate.name) key=\(keySeqBuffer) chainValid=\(result.valid) reason=\(result.reason)")
-                    if result.valid { valid.append(candidate) }
-                }
-                if !valid.isEmpty {
-                    discardTypeAhead()
-                    scheduleActivation(valid.map { $0.name })
-                    Diagnostics.shared.requestAXDump(after: 0.8)
-                    triggerMatchedThisWindow = true
-                    Diagnostics.shared.autoTriggerMatched()
-                    keySeqBuffer = ""
-                }
-            }
-            // Armed only while the sequence can still lead to a dropdown: a key that is not a
-            // parent key, not a trigger and not the start of a 2-key trigger ends it right away.
-            if !triggerMatchedThisWindow && !tipsActive {
-                let s = String(ch)
-                let useful = KeyMaps.parentKeys.contains(ch) || KeyMaps.triggers[s] != nil
-                    || KeyMaps.triggers.keys.contains { $0.count == 2 && $0.hasPrefix(s) }
-                if !useful {
-                    Diagnostics.shared.log("sequence broken by \(s); disarming")
-                    cancelScanWindow()
-                }
-            }
+        let outcome = tracker.key(single, optionDown: optionDown, at: ts,
+                                  listening: scanWindowActive, alreadyMatched: triggerMatchedThisWindow)
+        switch outcome {
+        case .none:
+            break
+        case .trigger(let names):
+            Diagnostics.shared.log("trigger key=\(single.map(String.init) ?? "") contexts=\(names.joined(separator: ","))")
+            discardTypeAhead()
+            scheduleActivation(names)
+            Diagnostics.shared.requestAXDump(after: 0.8)
+            triggerMatchedThisWindow = true
+            Diagnostics.shared.autoTriggerMatched()
+        case .broken:
+            Diagnostics.shared.log("sequence broken by \(single.map(String.init) ?? "?"); disarming")
+            cancelScanWindow()
         }
         return false
     }
 
     func handleFlagsChanged(optionDown: Bool) {
         guard enabled else { return }
-        let was = altIsDown
-        altIsDown = optionDown
+        let was = tracker.altDown
+        tracker.optionChanged(down: optionDown, at: now)
         if optionDown && !was {
-            lastAltDownTs = now
-            keysSinceOptionDown = 0
             if tipsActive { clearTips() } else {
                 startScanWindow()
                 Diagnostics.shared.autoBegin()
             }
-        } else if !optionDown && was {
-            disableWParent = false
         }
     }
 
     /// Called when the event tap was disabled by the system; key state may be stale.
     func resetAfterTapInterruption() {
         cancelScanWindow()
-        altIsDown = false
+        tracker.optionChanged(down: false, at: now)
     }
 
     func handleMouseDown() {
@@ -266,17 +247,7 @@ final class KeyTipEngine {
         cachedRoot = nil
         cachedRootPID = nil
         excelPID = nil
-        altIsDown = false
-    }
-
-    // MARK: Chain / sequence
-
-    private func chainValidity(_ req: TriggerRequest, _ ts: TimeInterval) -> (valid: Bool, reason: String) {
-        guard let parent = lastParentKey else { return (false, "none parent") }
-        guard parent == req.parent else { return (false, "wrong parent") }
-        if ts - lastParentTs > chainTimeout { return (false, "parent timeout") }
-        if !altIsDown && ts - lastAltDownTs > chainTimeout { return (false, "alt timeout") }
-        return (true, "valid")
+        tracker.optionChanged(down: false, at: now)
     }
 
     // MARK: Scan window
@@ -296,9 +267,7 @@ final class KeyTipEngine {
             self.scanWorkItem = nil
             self.cancelPendingActivations()
             if !self.tipsActive { self.clearTips() }
-            self.disableWParent = false
-            self.keySeqBuffer = ""
-            self.lastParentKey = nil
+            self.tracker.reset()
             self.updateEngaged()
         }
         scanWorkItem = work
@@ -313,7 +282,6 @@ final class KeyTipEngine {
         scanWorkItem?.cancel()
         scanWorkItem = nil
         cancelPendingActivations()
-        disableWParent = false
         clearTips()
         updateEngaged()
     }
@@ -356,20 +324,20 @@ final class KeyTipEngine {
         pendingActivations.removeAll()
     }
 
-    /// Attempts activation at several delays; later attempts only run while no tips were found.
+    /// Runs the locate attempts; each one only runs while no tips were found yet.
     private func scheduleActivation(_ names: [String]) {
         Diagnostics.shared.log("scheduleActivation names=\(names.joined(separator: ","))")
         cancelPendingActivations()
         pendingNames = names
         pendingTs = now
         let gen = generation
-        for delay in activationDelays {
+        for attempt in attempts {
             let work = DispatchWorkItem { [weak self] in
                 guard let self = self, self.generation == gen, self.scanWindowActive, !self.tipsActive else { return }
-                self.activateKeytips(names, generation: gen)
+                self.locate(names, sweep: attempt.sweep, generation: gen)
             }
             pendingActivations.append(work)
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+            DispatchQueue.main.asyncAfter(deadline: .now() + attempt.delay, execute: work)
         }
     }
 
@@ -383,168 +351,155 @@ final class KeyTipEngine {
         checkTimer?.invalidate()
         checkTimer = nil
         containerGoneSince = nil
+        if activeContainer != nil { onWatchContainer?(nil) }
         tipsActive = false
         activeContainer = nil
         activeContextName = nil
-        keySeqBuffer = ""
-        lastParentKey = nil
-        disableWParent = false
+        tracker.reset()
         pendingNames = []
         updateEngaged()
     }
 
-    /// Snapshots state on main, scans AX on the background queue, applies the result on main if still current.
-    private func activateKeytips(_ requested: [String]?, generation gen: Int) {
-        Diagnostics.shared.log("activateKeytips requested=\(requested?.joined(separator: ",") ?? "all")")
-        guard enabled else { Diagnostics.shared.log("activateKeytips guard failed: enabled=false"); return }
-        guard scanWindowActive else { Diagnostics.shared.log("activateKeytips guard failed: scanWindowActive=false"); return }
-        guard excelPID != nil else { Diagnostics.shared.log("activateKeytips guard failed: excelPID=nil"); return }
-        guard generation == gen else { Diagnostics.shared.log("activateKeytips guard failed: generation mismatch"); return }
-        guard scanInFlightGen != gen else { Diagnostics.shared.log("activateKeytips guard failed: scan already in flight"); return }
-        guard let root = rootElement() else {
-            Diagnostics.shared.log("activateKeytips rootElement nil")
-            return
+    /// Maps a classified snapshot to tip items (pure apart from reading the snapshot).
+    private static func located(_ snap: MenuSnapshot, _ c: Classification) -> Located {
+        var items: [Character: Item] = [:]
+        for (letter, i) in c.letters {
+            let e = snap.entries[i]
+            items[letter] = Item(element: e.element, frame: e.frame, label: e.label, enabled: e.text.enabled)
         }
+        return Located(container: snap.container, isMenu: snap.isMenu, contextName: c.contextName,
+                       byContent: c.byContent, items: items)
+    }
+
+    /// One staged probe attempt (stages 1-2, plus stage 3 when `sweep`). Snapshots state on main, reads AX on
+    /// the scan queue, applies the result on main if still current.
+    private func locate(_ names: [String], sweep: Bool, generation gen: Int) {
+        guard enabled, scanWindowActive, excelPID != nil, generation == gen else { return }
+        guard scanInFlightGen != gen else { Diagnostics.shared.log("locate skipped: attempt already in flight"); return }
+        guard let root = rootElement() else { Diagnostics.shared.log("locate: rootElement nil"); return }
         let screens = ScreenMap()
-        let all = KeyMaps.contexts(layout: layout)
-
-        // Requested contexts in request order; otherwise every context in priority order.
-        let candidates: [KeyContext]
-        if let names = requested, !names.isEmpty {
-            candidates = names.compactMap { n in all.first { $0.name == n } }
-        } else {
-            candidates = all
-        }
-
+        let all = contexts()
+        let candidates = names.compactMap { n in all.first { $0.name == n } }
         scanInFlightGen = gen
-        Diagnostics.shared.log("activateKeytips guards passed; scan queued contexts=\(candidates.map(\.name).joined(separator: ","))")
         let gate = scanGate
         let queuedAt = now
         scanQueue.async { [weak self] in
-            guard let self = self else { return }
             let startedAt = ProcessInfo.processInfo.systemUptime
-            var found: [Character: Item] = [:]
-            var container: AXUIElement?
-            var isMenu = false
-            var contextName: String?
-            var aborted = false
-            var visited = 0
-            var summaries: [(name: String, containerFound: Bool, buttonCount: Int, labels: [String], letters: [Character])] = []
-            for ctx in candidates {
-                if gate.bfsShouldStop(gen) { aborted = true; break }
-                let hit = self.findContainer(root: root, ctx: ctx, screens: screens, shouldStop: { gate.bfsShouldStop(gen) })
-                visited += hit.visited
-                if hit.aborted { aborted = true; break }
-                guard let c = hit.container else {
-                    summaries.append((ctx.name, false, 0, [], []))
-                    continue
+            let stop = { gate.shouldStop(gen) }
+            if stop() {
+                DispatchQueue.main.async { [weak self] in
+                    if self?.scanInFlightGen == gen { self?.scanInFlightGen = nil }
                 }
-                let buttons = self.gatherButtons(container: c, screens: screens)
-                let items = KeyTipEngine.assign(buttons.buttons, ctx: ctx)
-                summaries.append((ctx.name, true, buttons.buttons.count, buttons.buttons.map { $0.label }, items.keys.sorted()))
-                if !items.isEmpty { found = items; container = c; isMenu = hit.role == kAXMenuRole; contextName = ctx.name; break }
+                return
+            }
+            var result: Located?
+            var trail: [String] = []
+
+            func tryContainers(_ list: [AXUIElement], rung: String) {
+                for c in list.prefix(4) where result == nil && !stop() {
+                    let snap = MenuLocator.snapshot(c, screens: screens)
+                    // Content-only classification is reserved for real dropdown menus.
+                    if let cls = MenuClassifier.classify(snap.texts, candidates: candidates, all: all, byContent: snap.isMenu) {
+                        result = KeyTipEngine.located(snap, cls)
+                        trail.append("\(rung):hit(\(cls.contextName)\(cls.byContent ? ",content" : ""))")
+                    } else {
+                        trail.append("\(rung):\(snap.role ?? "?")x\(snap.entries.count)")
+                    }
+                }
+            }
+
+            let cheap = MenuLocator.cheapCandidates(app: root, screens: screens, shouldStop: stop)
+            trail.append("cheap calls=\(cheap.calls) menus=\(cheap.menus.count) surfaces=\(cheap.surfaces.count)")
+            tryContainers(cheap.menus, rung: "menu")
+            tryContainers(cheap.surfaces, rung: "surface")
+            if result == nil && sweep && !stop() {
+                let interest = candidates.isEmpty ? all : candidates
+                let s = MenuLocator.sweep(app: root, screens: screens,
+                                          interesting: { l in interest.contains { KeyMaps.anyLabelMatches($0, label: l) } },
+                                          shouldStop: stop)
+                trail.append("sweep visited=\(s.visited)\(s.aborted ? " aborted" : "") found=\(s.containers.count)")
+                tryContainers(s.containers, rung: "sweep")
             }
             let doneAt = ProcessInfo.processInfo.systemUptime
             DispatchQueue.main.async { [weak self] in
                 guard let self = self else { return }
                 if self.scanInFlightGen == gen { self.scanInFlightGen = nil }
-                Diagnostics.shared.log(String(format: "BFS scan %@: waited %.0f ms, ran %.0f ms, visited %d",
-                                              aborted ? "aborted" : "done", (startedAt - queuedAt) * 1000,
-                                              (doneAt - startedAt) * 1000, visited))
-                for summary in summaries {
-                    let labels = summary.labels.prefix(20).joined(separator: " | ")
-                    let letters = String(summary.letters)
-                    Diagnostics.shared.log("scan context=\(summary.name) container=\(summary.containerFound ? "yes" : "no") buttons=\(summary.buttonCount) labels=[\(labels)] letters=\(letters)")
-                }
-                self.applyScanResult(gen: gen, found: found, container: container, containerIsMenu: isMenu,
-                                     contextName: contextName, screens: screens)
+                Diagnostics.shared.log(String(format: "locate%@: waited %.0f ms, ran %.0f ms | %@",
+                                              sweep ? "+sweep" : "", (startedAt - queuedAt) * 1000,
+                                              (doneAt - startedAt) * 1000, trail.joined(separator: " | ")))
+                if let r = result { self.apply(r, gen: gen, screens: screens) }
             }
         }
     }
 
-    /// Shared by the BFS path and the menu-opened fast path. Runs on main; re-checks every guard.
-    private func applyScanResult(gen: Int, found: [Character: Item], container: AXUIElement?, containerIsMenu isMenu: Bool,
-                                 contextName: String?, screens: ScreenMap) {
-        guard generation == gen else { Diagnostics.shared.log("activateKeytips result ignored: generation mismatch"); return }
-        guard scanWindowActive else { Diagnostics.shared.log("activateKeytips result ignored: scanWindowActive=false"); return }
-        guard enabled else { Diagnostics.shared.log("activateKeytips result ignored: enabled=false"); return }
-        guard !tipsActive else { Diagnostics.shared.log("activateKeytips result ignored: tips already active"); return }
-        guard let cont = container else { Diagnostics.shared.log("activateKeytips result ignored: no container found"); return }
-        guard !found.isEmpty else { Diagnostics.shared.log("activateKeytips result ignored: no tips assigned"); return }
-        armPopoverWatch(container: cont)
+    /// Shared by the staged locator and the menu-opened push. Runs on main; re-checks every guard.
+    private func apply(_ r: Located, gen: Int, screens: ScreenMap) {
+        guard generation == gen, scanWindowActive, enabled, !tipsActive, !r.items.isEmpty else {
+            Diagnostics.shared.log("result ignored: gen=\(generation == gen) window=\(scanWindowActive) tips=\(tipsActive)")
+            return
+        }
+        armPopoverWatch(container: r.container)
         if let letter = typeAheadLetter {
-            if let item = found[letter] {
+            if let item = r.items[letter], item.enabled {
                 // Typed ahead: press straight away, never draw the tips.
                 Diagnostics.shared.log("type-ahead press letter=\(letter) (tips not drawn)")
                 discardTypeAhead()
-                activate(letter: letter, item: item, container: cont, contextName: contextName)
+                activate(letter: letter, item: item, container: r.container, contextName: r.contextName)
                 return
             }
-            Diagnostics.shared.log("type-ahead letter=\(letter) is not a tip here; showing tips")
+            Diagnostics.shared.log("type-ahead letter=\(letter) is not a usable tip here; showing tips")
             discardTypeAhead()
         }
-        items = found
-        activeContainer = cont
-        activeContextName = contextName
-        containerIsMenu = isMenu
-        overlay.show(found.map { (letter: $0.key, frame: $0.value.frame) }, screens: screens)
+        items = r.items
+        activeContainer = r.container
+        activeContextName = r.contextName
+        containerIsMenu = r.isMenu
+        overlay.show(r.items.map { (letter: $0.key, frame: $0.value.frame, enabled: $0.value.enabled) }, screens: screens)
         tipsActive = true
-        let shownLetters = String(found.keys.sorted())
-        Diagnostics.shared.log("tips shown count=\(found.count) letters=\(shownLetters)")
+        onWatchContainer?(r.container)
+        Diagnostics.shared.log("tips shown context=\(r.contextName)\(r.byContent ? " (by content)" : "") letters=\(String(r.items.keys.sorted()))")
         Diagnostics.shared.autoTipsShown()
         tipsShownTs = now
         tipsSerial += 1
         checkTimer?.invalidate()
-        checkTimer = Timer.scheduledTimer(withTimeInterval: isMenu ? 1.0 : 0.2, repeats: true) { [weak self] _ in
+        checkTimer = Timer.scheduledTimer(withTimeInterval: r.isMenu ? menuPoll : groupPoll, repeats: true) { [weak self] _ in
             self?.checkContainer()
         }
         updateEngaged()
     }
 
-    // MARK: Menu notifications (from AXWatcher, main thread)
+    // MARK: Push notifications (from AXWatcher, main thread)
 
-    /// Instant path: a menu opened right after a valid trigger, so collect straight from it (no BFS).
+    /// Rung 0: a menu opened during a KeyTip session. Read it straight away (no search).
+    /// After a trigger, the trigger's contexts are tried first; with no trigger (or none fitting),
+    /// the menu's own labels may still prove which context it is.
     func menuOpened(_ menu: AXUIElement) {
-        guard enabled, scanWindowActive, !tipsActive, !pendingNames.isEmpty, now - pendingTs < 1.5 else {
-            Diagnostics.shared.log("menuOpened ignored: enabled=\(enabled) scanWindow=\(scanWindowActive) tips=\(tipsActive) pending=\(pendingNames.count) age=\(now - pendingTs)")
+        guard enabled, scanWindowActive, !tipsActive else {
+            Diagnostics.shared.log("menuOpened ignored: enabled=\(enabled) scanWindow=\(scanWindowActive) tips=\(tipsActive)")
             return
         }
+        let triggered = !pendingNames.isEmpty && now - pendingTs < pushWindow
+        let all = contexts()
+        let candidates = triggered ? pendingNames.compactMap { n in all.first { $0.name == n } } : []
         let gen = generation
-        let all = KeyMaps.contexts(layout: layout)
-        let candidates = pendingNames.compactMap { n in all.first { $0.name == n } }
         let screens = ScreenMap()
         let gate = scanGate
-        // A BFS already running for this sequence stops at its next AX call, so this read of the
-        // menu waits for at most one call instead of a whole scan.
-        gate.fastPathStarted(gen)
+        // A staged probe already running for this sequence stops at its next AX call.
+        gate.pushStarted(gen)
         let notifiedAt = now
         scanQueue.async { [weak self] in
-            guard let self = self else { return }
             let startedAt = ProcessInfo.processInfo.systemUptime
-            // Read the menu once, then score it against each candidate context without more AX calls.
-            let buttons = self.gatherButtons(container: menu, screens: screens)
-            var found: [Character: Item] = [:]
-            var contextName: String?
-            var summary = "no usable context"
-            for ctx in candidates {
-                let items = KeyTipEngine.assign(buttons.buttons, ctx: ctx)
-                if !items.isEmpty && buttons.buttons.count >= ctx.minButtons {
-                    found = items
-                    contextName = ctx.name
-                    summary = "context=\(ctx.name) items=\(buttons.buttons.count) letters=\(String(items.keys.sorted()))"
-                    break
-                }
-                summary = "context=\(ctx.name) rejected items=\(buttons.buttons.count) letters=\(items.count)"
-            }
-            let isMenu = buttons.rootRole == kAXMenuRole
+            let snap = MenuLocator.snapshot(menu, screens: screens)
+            let cls = MenuClassifier.classify(snap.texts, candidates: candidates, all: all, byContent: snap.isMenu)
             let doneAt = ProcessInfo.processInfo.systemUptime
             DispatchQueue.main.async { [weak self] in
                 guard let self = self else { return }
-                Diagnostics.shared.log(String(format: "menuOpened fast path: %@ (waited %.0f ms, ran %.0f ms)",
-                                              summary, (startedAt - notifiedAt) * 1000, (doneAt - startedAt) * 1000))
-                if found.isEmpty { gate.fastPathFinished(gen); return }
-                self.applyScanResult(gen: gen, found: found, container: menu, containerIsMenu: isMenu,
-                                     contextName: contextName, screens: screens)
+                Diagnostics.shared.log(String(format: "menuOpened push: %@ entries=%d triggered=%@ (waited %.0f ms, ran %.0f ms)",
+                                              cls.map { "context=\($0.contextName)\($0.byContent ? " by content" : "")" } ?? "no context",
+                                              snap.entries.count, triggered ? "yes" : "no",
+                                              (startedAt - notifiedAt) * 1000, (doneAt - startedAt) * 1000))
+                guard let c = cls else { gate.pushFinished(gen); return }
+                self.apply(KeyTipEngine.located(snap, c), gen: gen, screens: screens)
             }
         }
     }
@@ -557,13 +512,18 @@ final class KeyTipEngine {
             dismissFoldedPopover(allowEsc: true, after: 0.2)
         }
         guard tipsActive else { return }
-        Diagnostics.shared.log("menuClosed while tips active; checking container")
+        checkContainer(immediate: true)
+    }
+
+    /// The container with tips on it was destroyed, or a dialog took focus.
+    func containerMayBeGone() {
+        guard tipsActive else { return }
         checkContainer(immediate: true)
     }
 
     /// Clears tips if the container disappeared (or left the screen) for longer than the grace period,
     /// or once the hard lifetime is exceeded. AX calls run off the main thread.
-    /// `immediate`: triggered by a menu-closed notification; no grace period, and one quick re-check if still alive.
+    /// `immediate`: triggered by a push notification; no grace period, and one quick re-check if still alive.
     private func checkContainer(immediate: Bool = false, retry: Bool = true) {
         guard let container = activeContainer, tipsActive else { return }
         if now - tipsShownTs > maxTipLifetime { clearTips(); return }
@@ -573,9 +533,9 @@ final class KeyTipEngine {
         }
         let serial = tipsSerial
         let screens = ScreenMap()
-        scanQueue.async {
+        scanQueue.async { [weak self] in
             var alive = false
-            let info = AX.info(container)
+            let info = AX.links(container)
             if info.role != nil, let f = info.frame, screens.isVisible(f) { alive = true }
             DispatchQueue.main.async { [weak self] in
                 guard let self = self else { return }
@@ -583,7 +543,7 @@ final class KeyTipEngine {
                 guard self.tipsSerial == serial, self.tipsActive else { return }
                 if immediate {
                     if !alive {
-                        Diagnostics.shared.log("menuClosed: container gone; clearing tips")
+                        Diagnostics.shared.log("container gone (push); clearing tips")
                         self.clearTips()
                     } else if retry {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
@@ -610,7 +570,13 @@ final class KeyTipEngine {
     /// A tip letter was chosen (typed, or typed ahead). A submenu letter keeps the tips going into
     /// the submenu; any other letter finishes and then closes a folded-group popover if one is open.
     private func activate(letter: Character, item: Item, container: AXUIElement?, contextName: String?) {
-        let ctx = contextName.flatMap { n in KeyMaps.contexts(layout: layout).first { $0.name == n } }
+        guard item.enabled else {
+            // A dimmed tip: the key is used up (so Excel does not act on it) but nothing is pressed.
+            Diagnostics.shared.log("letter=\(letter) is disabled; ignored")
+            NSSound.beep()
+            return
+        }
+        let ctx = contextName.flatMap(context(named:))
         if let child = ctx?.submenus[letter] {
             Diagnostics.shared.log("AX press letter=\(letter) opens submenu context=\(child)")
             clearTips()
@@ -640,40 +606,39 @@ final class KeyTipEngine {
         let el = item.element
         let point = CGPoint(x: item.frame.midX, y: item.frame.midY)
         let queue = scanQueue
-        queue.async {
-            AX.press(el)
-            queue.asyncAfter(deadline: .now() + 0.2) {
-            var stillOpen = false
-            if let c = container {
-                let ci = AX.info(c)
-                if ci.role != nil, let f = ci.frame, f.width > 1, f.height > 1 { stillOpen = true }
-            }
-            var hitIsItem = false
-            if stillOpen {
-                var hit: AXUIElement?
-                let sys = AXUIElementCreateSystemWide()
-                if AXUIElementCopyElementAtPosition(sys, Float(point.x), Float(point.y), &hit) == .success, let h = hit {
-                    let want = AX.label(el)
-                    hitIsItem = CFEqual(h, el) || (!want.isEmpty && AX.label(h) == want)
+        queue.async { [weak self] in
+            let accepted = AX.press(el)
+            queue.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+                var stillOpen = false
+                if let c = container {
+                    let ci = AX.links(c)
+                    if ci.role != nil, let f = ci.frame, f.width > 1, f.height > 1 { stillOpen = true }
                 }
-            }
-            DispatchQueue.main.async { [weak self] in
-                Diagnostics.shared.log("press result: menuStillOpen=\(stillOpen) hitIsItem=\(hitIsItem)")
-                guard let self = self else { return }
-                switch mode {
-                case .leaf(let allowEsc):
-                    if stillOpen && hitIsItem { self.syntheticClick(at: point) }
-                    // Menu still open and not confirmed as the item: the pick may not have happened.
-                    if !stillOpen || hitIsItem {
-                        self.dismissFoldedPopover(allowEsc: allowEsc, after: stillOpen ? 0.3 : 0.1)
-                    }
-                case .submenu(let child):
-                    // AXPress did not open the submenu (still no tips for it): click the item instead.
-                    if stillOpen && hitIsItem && !self.tipsActive && self.pendingNames == [child] {
-                        self.syntheticClick(at: point)
+                var hitIsItem = false
+                if stillOpen {
+                    var hit: AXUIElement?
+                    let sys = AXUIElementCreateSystemWide()
+                    if AXUIElementCopyElementAtPosition(sys, Float(point.x), Float(point.y), &hit) == .success, let h = hit {
+                        hitIsItem = CFEqual(h, el) || (!item.label.isEmpty && AX.label(h) == item.label)
                     }
                 }
-            }
+                DispatchQueue.main.async { [weak self] in
+                    Diagnostics.shared.log("press result: accepted=\(accepted) menuStillOpen=\(stillOpen) hitIsItem=\(hitIsItem)")
+                    guard let self = self else { return }
+                    switch mode {
+                    case .leaf(let allowEsc):
+                        if stillOpen && hitIsItem { self.syntheticClick(at: point) }
+                        // Menu still open and not confirmed as the item: the pick may not have happened.
+                        if !stillOpen || hitIsItem {
+                            self.dismissFoldedPopover(allowEsc: allowEsc, after: stillOpen ? 0.3 : 0.1)
+                        }
+                    case .submenu(let child):
+                        // AXPress did not open the submenu (still no tips for it): click the item instead.
+                        if stillOpen && hitIsItem && !self.tipsActive && self.pendingNames == [child] {
+                            self.syntheticClick(at: point)
+                        }
+                    }
+                }
             }
         }
     }
@@ -705,9 +670,9 @@ final class KeyTipEngine {
         let serial = popoverSerial
         let screens = ScreenMap()
         let app = rootElement() ?? AX.appElement(pid: pid)
-        scanQueue.async {
+        scanQueue.async { [weak self] in
             let (popover, trail) = KeyTipEngine.findPopover(from: container, app: app, screens: screens)
-            let window = popover == nil ? nil : KeyTipEngine.focusedWindow(app)
+            let window = popover == nil ? nil : AX.element(app, kAXFocusedWindowAttribute)
             DispatchQueue.main.async { [weak self] in
                 guard let self = self, self.popoverSerial == serial, self.excelPID == pid else { return }
                 guard let p = popover else {
@@ -749,9 +714,9 @@ final class KeyTipEngine {
         let serial = popoverSerial
         let screens = ScreenMap()
         let app = rootElement() ?? AX.appElement(pid: pid)
-        scanQueue.asyncAfter(deadline: .now() + delay) {
+        scanQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
             func visible() -> Bool {
-                let i = AX.info(watch.popover)
+                let i = AX.links(watch.popover)
                 return i.role != nil && (i.frame.map { screens.isVisible($0) } ?? false)
             }
             let outcome: String
@@ -760,7 +725,7 @@ final class KeyTipEngine {
             } else if KeyTipEngine.hasOpenMenu(app: app, screens: screens) {
                 outcome = "a dropdown is still open; left alone"
             } else {
-                let focused = KeyTipEngine.focusedWindow(app)
+                let focused = AX.element(app, kAXFocusedWindowAttribute)
                 let sameWindow = watch.window != nil && focused != nil && CFEqual(focused!, watch.window!)
                 if !sameWindow {
                     outcome = "focused window changed (dialog?); left open"
@@ -790,19 +755,20 @@ final class KeyTipEngine {
     /// Popover role as AppKit reports it (NSAccessibilityPopoverRole).
     private static let popoverRole = "AXPopover"
 
-    /// Walks up from the dropdown first; if no ancestor is a popover, looks for a visible popover near
-    /// the top of Excel's element tree. Returns the roles walked, for the diagnostics log.
+    /// Walks up from the dropdown first (one batched read per ancestor); if no ancestor is a popover,
+    /// looks for a visible popover near the top of Excel's element tree. Returns the roles walked,
+    /// for the diagnostics log.
     private static func findPopover(from el: AXUIElement, app: AXUIElement, screens: ScreenMap) -> (AXUIElement?, String) {
         var trail: [String] = []
-        var cur = el
+        var cur: AXUIElement? = AX.links(el).parent
         for _ in 0..<12 {
-            guard let ref = AX.copy(cur, kAXParentAttribute), CFGetTypeID(ref) == AXUIElementGetTypeID() else { break }
-            let parent = ref as! AXUIElement
-            let role = AX.role(parent) ?? "?"
+            guard let c = cur else { break }
+            let l = AX.links(c)
+            let role = l.role ?? "?"
             trail.append(role)
-            if role == popoverRole { return (parent, trail.joined(separator: ">")) }
+            if role == popoverRole { return (c, trail.joined(separator: ">")) }
             if role == kAXApplicationRole { break }
-            cur = parent
+            cur = l.parent
         }
         // Shallow search: windows, and their direct children.
         var level: [AXUIElement] = [app]
@@ -810,9 +776,9 @@ final class KeyTipEngine {
             var next: [AXUIElement] = []
             for e in level {
                 for k in AX.children(e) ?? [] {
-                    let info = AX.info(k)
-                    if info.role == kAXMenuBarRole { continue }
-                    if info.role == popoverRole, let f = info.frame, screens.isVisible(f) {
+                    let l = AX.links(k)
+                    if l.role == kAXMenuBarRole { continue }
+                    if l.role == popoverRole, let f = l.frame, screens.isVisible(f) {
                         return (k, trail.joined(separator: ">") + " | found by search")
                     }
                     if next.count < 200 { next.append(k) }
@@ -823,31 +789,17 @@ final class KeyTipEngine {
         return (nil, trail.joined(separator: ">"))
     }
 
-    private static func focusedWindow(_ app: AXUIElement) -> AXUIElement? {
-        guard let ref = AX.copy(app, kAXFocusedWindowAttribute), CFGetTypeID(ref) == AXUIElementGetTypeID() else { return nil }
-        return (ref as! AXUIElement)
-    }
-
     /// True while some dropdown menu of Excel's is still on screen (e.g. the user opened another one).
     private static func hasOpenMenu(app: AXUIElement, screens: ScreenMap) -> Bool {
-        guard let ref = AX.copy(app, kAXFocusedUIElementAttribute), CFGetTypeID(ref) == AXUIElementGetTypeID() else { return false }
-        var cur = ref as! AXUIElement
+        var cur = AX.element(app, kAXFocusedUIElementAttribute)
         for _ in 0..<6 {
-            let role = AX.role(cur)
-            if role == kAXMenuRole { return AX.frame(cur).map { screens.isVisible($0) } ?? false }
-            if role == kAXMenuItemRole, let pr = AX.copy(cur, kAXParentAttribute), CFGetTypeID(pr) == AXUIElementGetTypeID() {
-                cur = pr as! AXUIElement; continue
-            }
+            guard let c = cur else { break }
+            let l = AX.links(c)
+            if l.role == kAXMenuRole { return l.frame.map { screens.isVisible($0) } ?? false }
+            if l.role == kAXMenuItemRole { cur = l.parent; continue }
             break
         }
         return false
-    }
-
-    // MARK: AX traversal
-
-    /// Pickable entries: AXMenuItem in native dropdown menus (current Excel), AXMenuButton in the older gallery style.
-    static func isItemRole(_ role: String?) -> Bool {
-        role == kAXMenuItemRole || role == kAXMenuButtonRole
     }
 
     private func rootElement() -> AXUIElement? {
@@ -857,94 +809,5 @@ final class KeyTipEngine {
         cachedRoot = r
         cachedRootPID = pid
         return r
-    }
-
-    /// BFS for an AXGroup with enough visible AXMenuButtons, at least one matching the map.
-    /// Each element is read with one batched AX call (children included). Children of a group or menu
-    /// are read once while checking their parent and carry that info into the queue, so nothing is
-    /// read twice. `shouldStop` is polled before every AX call.
-    private func findContainer(root: AXUIElement, ctx: KeyContext, screens: ScreenMap,
-                               shouldStop: () -> Bool) -> (container: AXUIElement?, role: String?, aborted: Bool, visited: Int) {
-        var queue: [(element: AXUIElement, info: AXInfo?)] = [(root, nil)]
-        var head = 0
-        var processed = 0
-        var groupFallback: AXUIElement?
-        while head < queue.count && processed < bfsCap {
-            if shouldStop() { return (nil, nil, true, processed) }
-            processed += 1
-            let (el, known) = queue[head]
-            head += 1
-            let elInfo = known ?? AX.info(el)
-            let role = elInfo.role
-            if role == kAXMenuBarRole { continue }
-            if role == kAXMenuRole, !(elInfo.frame.map { screens.isVisible($0) } ?? false) { continue }
-            guard let kids = elInfo.children, !kids.isEmpty else { continue }
-            if role == kAXGroupRole || role == kAXMenuRole {
-                var kidInfos: [(element: AXUIElement, info: AXInfo?)] = []
-                kidInfos.reserveCapacity(kids.count)
-                var buttons = 0
-                var matches = 0
-                for ch in kids {
-                    if shouldStop() { return (nil, nil, true, processed) }
-                    let ci = AX.info(ch)
-                    kidInfos.append((ch, ci))
-                    guard KeyTipEngine.isItemRole(ci.role), let f = ci.frame, screens.isVisible(f) else { continue }
-                    buttons += 1
-                    if KeyMaps.anyLabelMatches(ctx.map, label: ci.label) { matches += 1 }
-                }
-                if buttons >= ctx.minButtons && matches >= 1 {
-                    // An open dropdown menu always wins; a matching ribbon/gallery group is only a fallback.
-                    if role == kAXMenuRole { return (el, role, false, processed) }
-                    if groupFallback == nil { groupFallback = el }
-                }
-                if processed < bfsCap - kids.count { queue.append(contentsOf: kidInfos) }
-            } else if processed < bfsCap - kids.count {
-                queue.append(contentsOf: kids.map { (element: $0, info: AXInfo?.none) })
-            }
-        }
-        return (groupFallback, groupFallback == nil ? nil : kAXGroupRole, false, processed)
-    }
-
-    /// DFS (depth <= 4) collecting visible, labelled AXMenuButtons / AXMenuItems. One batched AX call
-    /// per element (children included). Also returns the container's own role, so callers need no extra call.
-    private func gatherButtons(container: AXUIElement, screens: ScreenMap) -> (buttons: [(label: String, item: Item)], rootRole: String?) {
-        var buttons: [(label: String, item: Item)] = []
-        var rootRole: String?
-        func visit(_ el: AXUIElement, _ depth: Int) {
-            if depth > depthCap || buttons.count > 64 { return }
-            let info = AX.info(el)
-            if depth == 0 { rootRole = info.role }
-            if KeyTipEngine.isItemRole(info.role) {
-                let lbl = info.label
-                if !lbl.isEmpty, let f = info.frame, screens.isVisible(f) {
-                    buttons.append((lbl, Item(element: el, frame: f, label: lbl)))
-                }
-            }
-            if let kids = info.children { for k in kids { visit(k, depth + 1) } }
-        }
-        visit(container, 0)
-        return (buttons, rootRole)
-    }
-
-    /// Assigns letters by best match (pure, no AX calls).
-    /// Unlike the Lua original this doesn't depend on button order: "Thick Bottom Border" can never
-    /// take "B" (Bottom Border), and "Unmerge Cells" can never take "M" (Merge Cells).
-    private static func assign(_ buttons: [(label: String, item: Item)], ctx: KeyContext) -> [Character: Item] {
-        // Score every (button, letter) pair and assign greedily from the best score down.
-        var pairs: [(score: Int, button: Int, letter: Character)] = []
-        for (bi, b) in buttons.enumerated() {
-            for entry in ctx.map {
-                let s = KeyMaps.matchScore(ctx, patterns: entry.patterns, letter: entry.letter, label: b.label)
-                if s > 0 { pairs.append((s, bi, entry.letter)) }
-            }
-        }
-        pairs.sort { $0.score != $1.score ? $0.score > $1.score : $0.button < $1.button }
-        var found: [Character: Item] = [:]
-        var usedButtons = Set<Int>()
-        for p in pairs where found[p.letter] == nil && !usedButtons.contains(p.button) {
-            found[p.letter] = buttons[p.button].item
-            usedButtons.insert(p.button)
-        }
-        return found
     }
 }

@@ -16,7 +16,19 @@ struct KeyContext {
     let sheetSpecialCase: Bool
     /// Letters whose item opens a submenu, mapped to the context that submenu uses.
     /// Pressing one of these keeps the tips going into the submenu instead of finishing.
-    var submenus: [Character: String] = [:]
+    let submenus: [Character: String]
+    /// `map` with every pattern normalised once (see `LabelText.normalize`), so matching a menu
+    /// never re-normalises the static tables.
+    let normalizedMap: [(letter: Character, patterns: [String])]
+
+    init(name: String, map: LetterMap, minButtons: Int, sheetSpecialCase: Bool, submenus: [Character: String] = [:]) {
+        self.name = name
+        self.map = map
+        self.minButtons = minButtons
+        self.sheetSpecialCase = sheetSpecialCase
+        self.submenus = submenus
+        normalizedMap = map.map { (letter: $0.letter, patterns: $0.patterns.map(LabelText.normalize)) }
+    }
 }
 
 struct TriggerRequest {
@@ -351,36 +363,56 @@ enum KeyMaps {
     ]
     static let parentKeys: Set<Character> = ["h", "w", "a", "n", "p", "m", "r"]
 
-    // MARK: Label matching (labelMatches / anyLabelMatches)
+    /// First letters of the two-key triggers ("fq" -> "f"), so "can this key still lead to a
+    /// dropdown?" is one set lookup instead of a scan of every trigger.
+    static let twoKeyPrefixes: Set<Character> = Set(triggers.keys.filter { $0.count == 2 }.compactMap(\.first))
 
-    static func labelMatches(_ ctx: KeyContext, patterns: [String], letter: Character, label: String) -> Bool {
-        if label.isEmpty { return false }
-        let lower = label.lowercased()
-        if ctx.sheetSpecialCase && letter == "S" && (lower.contains("columns") || lower.contains("rows")) { return false }
-        for p in patterns where lower.contains(p.lowercased()) { return true }
-        return false
-    }
+    // MARK: Label matching
+    //
+    // Labels and patterns are compared normalised (case, accents, punctuation, "&" = "and", ellipsis
+    // dropped) and a pattern must match whole words. "More Borders…" is then an exact match for
+    // "More Borders", "Hide & Unhide" equals "Hide and Unhide", and "Up" can never match inside "Group".
 
-    /// 0 = no match. An exact match beats a substring match, and a longer pattern beats a shorter one,
+    /// 0 = no match. An exact match beats a word match, and a longer pattern beats a shorter one,
     /// so the most specific letter wins whatever order Excel lists the buttons in.
+    /// `label` must already be normalised (`LabelText.normalize`); `patterns` are normalised too.
     static func matchScore(_ ctx: KeyContext, patterns: [String], letter: Character, label: String) -> Int {
-        guard labelMatches(ctx, patterns: patterns, letter: letter, label: label) else { return 0 }
-        let lower = label.lowercased().trimmingCharacters(in: .whitespaces)
+        if label.isEmpty { return 0 }
+        if ctx.sheetSpecialCase && letter == "S"
+            && (LabelText.containsWords(label, "columns") || LabelText.containsWords(label, "rows")) { return 0 }
         var best = 0
-        for p in patterns {
-            let pl = p.lowercased()
-            if lower == pl { best = max(best, 10_000) }
-            else if lower.contains(pl) { best = max(best, pl.count) }
+        for p in patterns where !p.isEmpty {
+            if label == p { return 10_000 }
+            if LabelText.containsWords(label, p) { best = max(best, p.count) }
         }
         return best
     }
 
-    static func anyLabelMatches(_ map: LetterMap, label: String) -> Bool {
+    /// True if the (normalised) label matches any pattern of the context.
+    static func anyLabelMatches(_ ctx: KeyContext, label: String) -> Bool {
         if label.isEmpty { return false }
-        let lower = label.lowercased()
-        for entry in map {
-            for p in entry.patterns where lower.contains(p.lowercased()) { return true }
+        for entry in ctx.normalizedMap {
+            for p in entry.patterns where !p.isEmpty && LabelText.containsWords(label, p) { return true }
         }
         return false
+    }
+}
+
+/// Label normalisation shared by the matcher and the menu reader.
+enum LabelText {
+    private static let locale = Locale(identifier: "en_US")
+
+    static func normalize(_ s: String) -> String {
+        if s.isEmpty { return "" }
+        let folded = s.replacingOccurrences(of: "&", with: " and ")
+            .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: locale)
+        return folded.split { !$0.isLetter && !$0.isNumber && $0 != "%" }.joined(separator: " ")
+    }
+
+    /// Whole-word containment of two normalised strings.
+    static func containsWords(_ haystack: String, _ needle: String) -> Bool {
+        guard !needle.isEmpty, haystack.count >= needle.count else { return false }
+        if haystack == needle { return true }
+        return (" " + haystack + " ").contains(" " + needle + " ")
     }
 }

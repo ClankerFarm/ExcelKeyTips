@@ -53,42 +53,52 @@ final class Updater: NSObject, URLSessionTaskDelegate {
     /// Installed build number (CFBundleVersion).
     var localVersion: Int { Int(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "") ?? 0 }
 
-    /// Installed version, from CFBundleShortVersionString ("1.0.8" or "1.0.9-beta.2").
+    /// Installed version, from CFBundleShortVersionString ("1.1.0" or "1.1.0-beta.1").
     var localKey: VersionKey {
         let short = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
-        return VersionKey(tag: short) ?? VersionKey(build: localVersion, stable: true, beta: 0)
+        return VersionKey(tag: short) ?? VersionKey(major: 0, minor: 0, patch: localVersion, stable: true, beta: 0)
     }
 
-    /// Release order: 1.0.8-beta.1 < 1.0.8-beta.2 < 1.0.8 < 1.0.9-beta.1.
+    /// Release order: 1.0.14 < 1.1.0-beta.1 < 1.1.0-beta.2 < 1.1.0 < 1.1.1-beta.1.
     /// A beta is a test build of the *next* stable version, so the stable release with the same
     /// number is newer than every beta of it.
     struct VersionKey: Comparable {
-        let build: Int
+        let major: Int
+        let minor: Int
+        let patch: Int
         let stable: Bool
         let beta: Int
 
-        /// "v1.0.8", "1.0.8", "v1.0.9-beta.2"; any other suffix ("-perf.1") counts as a pre-release.
+        /// "v1.1.0", "1.1.0", "v1.1.0-beta.1"; any other suffix ("-perf.1") counts as a pre-release.
         init?(tag: String) {
-            guard let n = Updater.buildNumber(fromTag: tag) else { return nil }
             let body = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
-            build = n
-            if let dash = body.firstIndex(of: "-") {
+            let sides = body.split(separator: "-", maxSplits: 1)
+            let nums = sides[0].split(separator: ".").map { Int($0) }
+            guard nums.count == 3, let maj = nums[0], let min = nums[1], let pat = nums[2] else { return nil }
+            major = maj
+            minor = min
+            patch = pat
+            if sides.count == 2 {
                 stable = false
-                beta = Int(body[body.index(after: dash)...].split(separator: ".").last ?? "") ?? 0
+                beta = Int(sides[1].split(separator: ".").last ?? "") ?? 0
             } else {
                 stable = true
                 beta = 0
             }
         }
 
-        init(build: Int, stable: Bool, beta: Int) {
-            self.build = build
+        init(major: Int, minor: Int, patch: Int, stable: Bool, beta: Int) {
+            self.major = major
+            self.minor = minor
+            self.patch = patch
             self.stable = stable
             self.beta = beta
         }
 
         static func < (a: VersionKey, b: VersionKey) -> Bool {
-            if a.build != b.build { return a.build < b.build }
+            if (a.major, a.minor, a.patch) != (b.major, b.minor, b.patch) {
+                return (a.major, a.minor, a.patch) < (b.major, b.minor, b.patch)
+            }
             if a.stable != b.stable { return !a.stable }
             return a.beta < b.beta
         }
