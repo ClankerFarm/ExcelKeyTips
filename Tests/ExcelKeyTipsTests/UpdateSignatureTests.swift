@@ -122,3 +122,22 @@ private func releaseJSON(_ tag: String, prerelease: Bool = false, signed: Bool) 
     let release = try #require(Updater.installableReleases(from: [releaseJSON("v1.0.13", signed: true)]).first)
     #expect(release.sigURL.lastPathComponent == "ExcelKeyTips.zip.sig")
 }
+
+@Test func semverVersionKeyOrderingAcrossMinorVersions() throws {
+    let ordered = ["v1.0.14", "v1.1.0-beta.1", "v1.1.0-beta.2", "v1.1.0", "v1.1.1-beta.1", "v1.1.1"]
+        .compactMap(Updater.VersionKey.init(tag:))
+    #expect(ordered.count == 6)
+    for i in 0..<(ordered.count - 1) {
+        #expect(ordered[i] < ordered[i + 1])
+    }
+}
+
+@Test func betaChannelPicks110BetaOver1014() {
+    let list = [
+        releaseJSON("v1.0.14", prerelease: false, signed: true),
+        releaseJSON("v1.1.0-beta.1", prerelease: true, signed: true),
+    ]
+    let picked = Updater.pickRelease(from: list, beta: true)
+    #expect(picked?["tag_name"] as? String == "v1.1.0-beta.1")
+    #expect(Updater.installableReleases(from: list).map(\.tag) == ["v1.1.0-beta.1", "v1.0.14"])
+}

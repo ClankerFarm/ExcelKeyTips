@@ -29,6 +29,9 @@ final class ExcelMonitor {
         self.engine = engine
         watcher.onMenuOpened = { [weak engine] menu in engine?.menuOpened(menu) }
         watcher.onMenuClosed = { [weak engine] el in engine?.menuClosed(el) }
+        watcher.onWatchedElementDestroyed = { [weak engine] in engine?.containerMayBeGone() }
+        watcher.onFocusedWindowChanged = { [weak engine] in engine?.containerMayBeGone() }
+        engine.onWatchContainer = { [weak watcher] el in watcher?.watch(el) }
         engine.onEngagedChanged = { [weak self] engaged in
             if engaged { self?.installMouseMonitor() } else { self?.removeMouseMonitor() }
         }

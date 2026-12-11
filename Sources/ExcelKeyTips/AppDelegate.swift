@@ -365,7 +365,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Settin
         if release.key < updater.localKey {
             info += " It is older than the version you have now; Check for Updates will offer the newer one again."
         }
-        if release.build < 7 {
+        if release.key < Updater.VersionKey(major: 1, minor: 0, patch: 7, stable: true, beta: 0) {
             info += " Versions before 1.0.7 have no beta menu, so you will only get regular updates until you update again."
         }
         alert.informativeText = info

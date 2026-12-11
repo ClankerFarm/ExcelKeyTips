@@ -36,17 +36,19 @@ final class RoundedView: NSView {
 /// Flipped container so scroll content starts at the top.
 private final class FlippedView: NSView { override var isFlipped: Bool { true } }
 
-/// Lays out 18x20 tip pills left to right, wrapping at a fixed width.
+/// Lays out tip pills (Excel's size, see TipStyle) left to right, wrapping at a fixed width.
 private final class PillFlow: NSView {
     init(maps: LetterMap, width: CGFloat) {
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
-        let w: CGFloat = 18, h: CGFloat = 20, gap: CGFloat = 4
+        let h: CGFloat = TipStyle.height, gap: CGFloat = 4
         var x: CGFloat = 0, y: CGFloat = 0
         for entry in maps {
+            let letter = String(entry.letter).uppercased()
+            let w = TipStyle.size(for: letter).width
             if x + w > width { x = 0; y += h + gap }
             let pill = TipView(frame: NSRect(x: x, y: y, width: w, height: h))
-            pill.letter = String(entry.letter).uppercased()
+            pill.letter = letter
             pill.toolTip = entry.patterns.first
             addSubview(pill)
             x += w + gap
